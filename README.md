@@ -199,6 +199,22 @@ python -m venv .venv
 .\.venv\Scripts\python -m pytest -q          # тесты
 ```
 
+## Сборка в один exe
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+```
+
+Скрипт ставит PyInstaller в `.venv`, рисует иконку и собирает `dist\NexusManager.exe`
+(около 57 МБ). Python на целевом ПК не нужен. Демо-режим: `NexusManager.exe --demo`.
+
+- При запуске exe распаковывается во временную папку, поэтому окно появляется через несколько
+  секунд.
+- Exe не подписан: Windows SmartScreen может предупредить при первом запуске
+  («Подробнее» → «Выполнить в любом случае»).
+- Настройки, профили, пароли (Windows Credential Manager), бэкапы и `audit.log` те же, что
+  при запуске из исходников: `%APPDATA%\NexusGUI` и реестр пользователя.
+
 ## Способы подключения
 
 | Протокол | Как работает | Когда использовать |
@@ -237,4 +253,7 @@ nexusgui/
     style.py        темы и иконки (рисуются кодом)
     tables.py, ops_models.py, dialogs.py
 tests/
+nexus_manager.py     точка входа для сборки exe
+build_exe.ps1        сборка dist\NexusManager.exe (PyInstaller)
+tools/make_icon.py   иконка приложения
 ```
