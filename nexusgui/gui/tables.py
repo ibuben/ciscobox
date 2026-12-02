@@ -1,0 +1,259 @@
+"""Табличные модели Qt для портов и VLAN."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
+from PySide6.QtGui import QBrush, QColor
+
+import re
+
+from ..model import LldpNeighbor, MacEntry, Port, Vlan, natural_key
+
+SORT_ROLE = Qt.UserRole + 1
+
+STATE_COLORS = {
+    "connected": QColor("#43a047"),
+    "disabled": QColor("#8a8a8a"),
+    "err-disabled": QColor("#c62828"),
+    "errdisabled": QColor("#c62828"),
+}
+
+STATE_LABELS = {
+    "connected": "up",
+    "notconnect": "нет линка",
+    "disabled": "выключен",
+    "sfpabsent": "нет SFP",
+    "xcvrabsent": "нет SFP",
+    "err-disabled": "err-disabled",
+}
+
+
+class PortTableModel(QAbstractTableModel):
+    HEADERS = ["Порт", "Описание", "Админ", "Состояние", "Режим", "VLAN", "Сосед (LLDP)",
+               "Скорость", "Дуплекс", "Тип"]
+
+    def __init__(self):
+        super().__init__()
+        self.ports: list[Port] = []
+        self.neighbors: dict[str, list[LldpNeighbor]] = {}
+
+    def set_ports(self, ports: list[Port], neighbors: dict[str, list[LldpNeighbor]] | None = None) -> None:
+        self.beginResetModel()
+        self.ports = ports
+        self.neighbors = neighbors or {}
+        self.endResetModel()
+
+    def _neighbor(self, p: Port) -> str:
+        return "; ".join(n.short for n in self.neighbors.get(p.name, []))
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.ports)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return self.HEADERS[section]
+        return None
+
+    def _cell(self, p: Port, col: int) -> str:
+        return [
+            p.name,
+            p.description,
+            "вкл" if p.admin_up else "выкл",
+            STATE_LABELS.get(p.state.lower(), p.state),
+            p.mode,
+            p.vlan_summary,
+            self._neighbor(p),
+            p.speed,
+            p.duplex,
+            p.type,
+        ][col]
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        p = self.ports[index.row()]
+        col = index.column()
+        if role == Qt.DisplayRole:
+            return self._cell(p, col)
+        if role == SORT_ROLE:
+            if col == 0:
+                return natural_key(p.name)
+            if col == 5 and p.mode == "access":
+                return f"{p.access_vlan or 0:05d}"
+            return self._cell(p, col).lower()
+        if role == Qt.ForegroundRole:
+            color = STATE_COLORS.get(p.state.lower())
+            if col in (2, 3) and color is not None:
+                return QBrush(color)
+            if not p.editable:
+                return QBrush(QColor("#8a8a8a"))
+        if role == Qt.ToolTipRole:
+            if col == 6 and self.neighbors.get(p.name):
+                return "\n\n".join(
+                    f"{n.system_name or n.chassis_id}\nпорт: {n.port_id} {n.port_desc}\n"
+                    f"mgmt: {n.mgmt_addr or '—'}\n{n.system_desc}"
+                    for n in self.neighbors[p.name]
+                )
+            if not p.editable:
+                return "Этот интерфейс только для просмотра"
+            if p.mode == "trunk":
+                return f"Разрешённые VLAN: {p.trunk_vlans}"
+        return None
+
+
+class VlanTableModel(QAbstractTableModel):
+    HEADERS = ["ID", "Имя", "Состояние", "Порты"]
+
+    def __init__(self):
+        super().__init__()
+        self.vlans: list[Vlan] = []
+
+    def set_vlans(self, vlans: list[Vlan]) -> None:
+        self.beginResetModel()
+        self.vlans = vlans
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.vlans)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return self.HEADERS[section]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        v = self.vlans[index.row()]
+        col = index.column()
+        values = [str(v.id), v.name, v.state + (" (shutdown)" if v.shutdown else ""), v.ports]
+        if role == Qt.DisplayRole:
+            return values[col]
+        if role == SORT_ROLE:
+            return f"{v.id:05d}" if col == 0 else values[col].lower()
+        if role == Qt.ToolTipRole and col == 3:
+            return v.ports.replace(", ", "\n")
+        return None
+
+
+class FilterProxy(QSortFilterProxyModel):
+    def __init__(self, source):
+        super().__init__()
+        self.setSourceModel(source)
+        self.setSortRole(SORT_ROLE)
+        self.setFilterCaseSensitivity(Qt.CaseInsensitive)
+        self.setFilterKeyColumn(-1)
+
+
+class _SimpleModel(QAbstractTableModel):
+    """Таблица только для чтения: строки задаются функцией values(item)."""
+
+    HEADERS: list[str] = []
+
+    def __init__(self):
+        super().__init__()
+        self.items: list = []
+
+    def set_items(self, items: list) -> None:
+        self.beginResetModel()
+        self.items = items
+        self.endResetModel()
+
+    def values(self, item) -> list[str]:
+        raise NotImplementedError
+
+    def sort_value(self, item, col: int) -> str:
+        return self.values(item)[col].lower()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.items)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return self.HEADERS[section]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        item = self.items[index.row()]
+        if role in (Qt.DisplayRole, Qt.ToolTipRole):
+            return self.values(item)[index.column()]
+        if role == SORT_ROLE:
+            return self.sort_value(item, index.column())
+        return None
+
+
+class MacTableModel(_SimpleModel):
+    HEADERS = ["MAC", "VLAN", "Порт", "Тип", "Возраст"]
+
+    def values(self, e: MacEntry) -> list[str]:
+        return [e.mac, e.vlan, e.port, e.type, e.age]
+
+    def sort_value(self, e: MacEntry, col: int) -> str:
+        if col == 1:
+            return e.vlan.zfill(5)
+        if col == 2:
+            return natural_key(e.port)
+        return super().sort_value(e, col)
+
+
+class LldpTableModel(_SimpleModel):
+    HEADERS = ["Локальный порт", "Устройство", "Порт соседа", "Описание порта соседа",
+               "Mgmt-адрес", "Возможности", "Chassis ID", "Система"]
+
+    def values(self, n: LldpNeighbor) -> list[str]:
+        return [n.local_port, n.system_name, n.port_id, n.port_desc, n.mgmt_addr,
+                n.capabilities, n.chassis_id, n.system_desc]
+
+    def sort_value(self, n: LldpNeighbor, col: int) -> str:
+        return natural_key(n.local_port) if col == 0 else super().sort_value(n, col)
+
+
+_MAC_SEP_RE = re.compile(r"[\s:.\-]")
+_HEX_RE = re.compile(r"^[0-9a-f]+$")
+
+
+class MacFilterProxy(FilterProxy):
+    """Фильтр MAC-таблицы: MAC в любом формате (0050.56aa…, 00:50:56:…, 005056…),
+    плюс точный выбор порта и VLAN."""
+
+    def __init__(self, source: MacTableModel):
+        super().__init__(source)
+        self.text = ""
+        self.port = ""
+        self.vlan = ""
+
+    def set_text(self, text: str):
+        self.text = text.strip().lower()
+        self.invalidateFilter()
+
+    def set_port(self, port: str):
+        self.port = port
+        self.invalidateFilter()
+
+    def set_vlan(self, vlan: str):
+        self.vlan = vlan
+        self.invalidateFilter()
+
+    def filterAcceptsRow(self, row, parent):
+        e: MacEntry = self.sourceModel().items[row]
+        if self.port and e.port != self.port:
+            return False
+        if self.vlan and e.vlan != self.vlan:
+            return False
+        if not self.text:
+            return True
+        if self.text in f"{e.mac} {e.mac_colon} {e.vlan} {e.port.lower()} {e.type}":
+            return True
+        hex_only = _MAC_SEP_RE.sub("", self.text)
+        return bool(hex_only) and bool(_HEX_RE.match(hex_only)) and hex_only in e.mac_hex
