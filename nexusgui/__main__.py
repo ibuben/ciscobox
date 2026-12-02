@@ -9,13 +9,15 @@ def main() -> int:
     parser.add_argument("--demo", action="store_true", help="работать с имитацией коммутатора")
     args = parser.parse_args()
 
+    from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication
 
+    from .gui import style
     from .gui.main_window import MainWindow
 
     app = QApplication(sys.argv)
     app.setApplicationName("Nexus Manager")
-    app.setStyle("Fusion")
+    style.apply_theme(app, QSettings("NexusGUI", "NexusManager").value("dark", False, type=bool))
     win = MainWindow(demo=args.demo)
     win.show()
     return app.exec()

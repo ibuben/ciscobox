@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 
 from .model import EDITABLE_PORT_RE
@@ -306,6 +307,443 @@ def vlan_delete(vids: list[int]) -> list[str]:
     if 1 in checked:
         raise ValidationError("VLAN 1 удалить нельзя.")
     return [f"no vlan {compress_vlans(checked)}"]
+
+
+# --------------------------------------------------------------------------- L3: SVI, loopback, IP
+
+
+L3_IF_RE = re.compile(r"^(Vlan\d+|loopback\d+|Ethernet\d+/\d+(/\d+)?|port-channel\d+)$")
+VRF_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
+SVI_MTU_RANGE = (576, 9216)
+
+
+def check_ip(text: str) -> str:
+    """'10.0.10.1/24' или '10.0.10.1 255.255.255.0' → '10.0.10.1/24'."""
+    t = " ".join(str(text).split())
+    if not t:
+        raise ValidationError("Не указан IP-адрес.")
+    parts = t.split(" ")
+    if len(parts) == 2:
+        t = f"{parts[0]}/{parts[1]}"
+    if "/" not in t:
+        raise ValidationError(f"«{text}»: укажите маску — 10.0.10.1/24 или 10.0.10.1 255.255.255.0.")
+    try:
+        iface = ipaddress.IPv4Interface(t)
+    except ValueError:
+        raise ValidationError(f"«{text}» — не IPv4-адрес с маской (пример: 10.0.10.1/24).") from None
+    ip, net = iface.ip, iface.network
+    if net.prefixlen == 0 or ip.is_unspecified or ip.is_multicast or ip.is_loopback:
+        raise ValidationError(f"«{text}» нельзя назначить интерфейсу.")
+    if net.prefixlen < 31 and ip in (net.network_address, net.broadcast_address):
+        raise ValidationError(f"{ip} — адрес сети или broadcast для /{net.prefixlen}.")
+    return f"{ip}/{net.prefixlen}"
+
+
+def check_ip_list(text: str) -> list[str]:
+    """Список адресов через запятую, точку с запятой или с новой строки."""
+    items = [x for x in re.split(r"[,;\n]+", text or "") if x.strip()]
+    out = [check_ip(x) for x in items]
+    if len(set(out)) != len(out):
+        raise ValidationError("Адрес указан дважды.")
+    return out
+
+
+def check_vrf(name: str) -> str:
+    name = (name or "").strip() or "default"
+    if not VRF_NAME_RE.match(name):
+        raise ValidationError("Имя VRF: 1–32 символа, латиница, цифры и «_ . -».")
+    return name
+
+
+def check_l3_names(names: list[str]) -> list[str]:
+    if not names:
+        raise ValidationError("Не выбрано ни одного интерфейса.")
+    bad = [n for n in names if not L3_IF_RE.match(n)]
+    if bad:
+        raise ValidationError("Эти интерфейсы нельзя менять из программы: " + ", ".join(bad)
+                              + ". mgmt0 доступен только для просмотра.")
+    return names
+
+
+def l3_name(kind: str, number: int | str) -> str:
+    if kind == "svi":
+        return f"Vlan{check_vlan_id(number)}"
+    if kind == "loopback":
+        try:
+            n = int(str(number).strip())
+        except ValueError:
+            raise ValidationError(f"«{number}» — не номер loopback.") from None
+        if not 0 <= n <= 1023:
+            raise ValidationError("Номер loopback: 0–1023.")
+        return f"loopback{n}"
+    raise ValidationError(f"Неизвестный тип интерфейса: {kind}")
+
+
+def _per_l3(names: list[str], body: list[str]) -> list[str]:
+    cmds: list[str] = []
+    for n in check_l3_names(names):
+        cmds.append(f"interface {n}")
+        cmds.extend(f"  {c}" for c in body)
+    return cmds
+
+
+def l3_create(kind: str, number: int | str, ip: str = "", description: str = "",
+              vrf: str = "default", up: bool = True) -> list[str]:
+    name = l3_name(kind, number)
+    body: list[str] = []
+    vrf = check_vrf(vrf)
+    if vrf != "default":
+        body.append(f"vrf member {vrf}")  # до адреса: смена VRF стирает IP-настройки
+    text = check_description(description)
+    if text:
+        body.append(f"description {text}")
+    if ip.strip():
+        body.append(f"ip address {check_ip(ip)}")
+    body.append("no shutdown" if up else "shutdown")
+    return _per_l3([name], body)
+
+
+def l3_admin(names: list[str], up: bool) -> list[str]:
+    return _per_l3(names, ["no shutdown" if up else "shutdown"])
+
+
+def l3_description(names: list[str], text: str) -> list[str]:
+    text = check_description(text)
+    return _per_l3(names, [f"description {text}" if text else "no description"])
+
+
+def l3_mtu(name: str, mtu: int | str) -> list[str]:
+    try:
+        v = int(str(mtu).strip())
+    except ValueError:
+        raise ValidationError(f"MTU «{mtu}» — не число.") from None
+    lo, hi = SVI_MTU_RANGE
+    if not lo <= v <= hi:
+        raise ValidationError(f"MTU SVI: {lo}–{hi}.")
+    return _per_l3([name], [f"mtu {v}"])
+
+
+def l3_addresses(name: str, cur_vrf: str, cur_primary: str | None, cur_secondaries: list[str],
+                 vrf: str, primary: str, secondaries: list[str]) -> list[str]:
+    """Разница между текущими и новыми VRF/адресами. primary и secondaries — уже
+    проверенные check_ip строки ('' — без адреса)."""
+    body: list[str] = []
+    vrf = check_vrf(vrf)
+    cur_vrf = cur_vrf or "default"
+    if secondaries and not primary:
+        raise ValidationError("Вторичные адреса возможны только при основном.")
+    if primary and primary in secondaries:
+        raise ValidationError(f"{primary} указан и основным, и вторичным.")
+    if vrf != cur_vrf:
+        body.append(f"vrf member {vrf}" if vrf != "default" else f"no vrf member {cur_vrf}")
+        cur_primary, cur_secondaries = None, []  # NX-OS стирает L3-настройки при смене VRF
+    # Сначала убираем лишние вторичные: основной нельзя снять, пока они есть.
+    body += [f"no ip address {s} secondary" for s in cur_secondaries if s not in secondaries]
+    if primary != (cur_primary or ""):
+        if primary:
+            body.append(f"ip address {primary}")
+        elif cur_primary:
+            body.append(f"no ip address {cur_primary}")
+    body += [f"ip address {s} secondary" for s in secondaries if s not in cur_secondaries]
+    return _per_l3([name], body) if body else []
+
+
+def l3_delete(names: list[str]) -> list[str]:
+    check_l3_names(names)
+    bad = [n for n in names if not n.startswith(("Vlan", "loopback"))]
+    if bad:
+        raise ValidationError("Удалить можно только SVI и loopback. У портов снимите адрес в свойствах: "
+                              + ", ".join(bad))
+    return [f"no interface {n}" for n in names]
+
+
+# --------------------------------------------------------------------------- статические маршруты
+
+
+ROUTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,50}$")
+NEXTHOP_IF_RE = re.compile(r"^(Null0|Vlan\d+|loopback\d+|Ethernet\d+/\d+(/\d+)?|port-channel\d+|mgmt0)$")
+
+
+def check_prefix(text: str) -> str:
+    """'10.1.0.0/16', '10.1.0.0 255.255.0.0', 'default' → '10.1.0.0/16'."""
+    t = " ".join(str(text).split())
+    if t.lower() in ("default", "0/0"):
+        return "0.0.0.0/0"
+    parts = t.split(" ")
+    if len(parts) == 2:
+        t = f"{parts[0]}/{parts[1]}"
+    if "/" not in t:
+        raise ValidationError(f"«{text}»: укажите маску — 10.1.0.0/16, для одного хоста /32.")
+    try:
+        net = ipaddress.IPv4Network(t, strict=False)
+    except ValueError:
+        raise ValidationError(f"«{text}» — не IPv4-подсеть (пример: 10.1.0.0/16).") from None
+    if str(net) != t and ipaddress.IPv4Interface(t).ip != net.network_address:
+        raise ValidationError(f"«{text}» — не адрес сети. Имелось в виду {net}?")
+    return str(net)
+
+
+def static_route_line(prefix: str, nexthop: str = "", iface: str = "", pref: int | str | None = None,
+                      name: str = "", tag: str | int = "") -> str:
+    parts = [check_prefix(prefix)]
+    iface = (iface or "").strip()
+    nexthop = (nexthop or "").strip()
+    if not iface and not nexthop:
+        raise ValidationError("Укажите шлюз (next-hop), интерфейс или Null0.")
+    if iface:
+        if not NEXTHOP_IF_RE.match(iface):
+            raise ValidationError(f"«{iface}» — не интерфейс (Vlan10, Ethernet1/48, Null0…).")
+        parts.append(iface)
+    if nexthop:
+        if iface == "Null0":
+            raise ValidationError("С Null0 шлюз не указывается.")
+        try:
+            nh = ipaddress.IPv4Address(nexthop)
+        except ValueError:
+            raise ValidationError(f"«{nexthop}» — не IPv4-адрес шлюза.") from None
+        if nh.is_unspecified or nh.is_multicast or nh.is_loopback:
+            raise ValidationError(f"{nh} не может быть шлюзом.")
+        parts.append(str(nh))
+    name = (name or "").strip()
+    if name:
+        if not ROUTE_NAME_RE.match(name):
+            raise ValidationError("Имя маршрута: до 50 символов, латиница, цифры и «_ . -».")
+        parts += ["name", name]
+    tag = str(tag or "").strip()
+    if tag:
+        if not tag.isdigit() or int(tag) > 4294967295:
+            raise ValidationError("Tag — число 0–4294967295.")
+        parts += ["tag", tag]
+    if pref not in (None, ""):
+        try:
+            p = int(str(pref).strip())
+        except ValueError:
+            raise ValidationError(f"Дистанция «{pref}» — не число.") from None
+        if not 1 <= p <= 255:
+            raise ValidationError("Административная дистанция: 1–255.")
+        if p != 1:
+            parts.append(str(p))
+    return " ".join(parts)
+
+
+def _in_vrf(vrf: str, lines: list[str]) -> list[str]:
+    vrf = check_vrf(vrf)
+    if vrf == "default":
+        return lines
+    return [f"vrf context {vrf}"] + [f"  {ln}" for ln in lines] + ["exit"]
+
+
+def static_add(vrf: str, prefix: str, nexthop: str = "", iface: str = "", pref=None,
+               name: str = "", tag="") -> list[str]:
+    return _in_vrf(vrf, [f"ip route {static_route_line(prefix, nexthop, iface, pref, name, tag)}"])
+
+
+def static_delete(routes: list) -> list[str]:
+    """routes — StaticRoute из конфигурации: удаляем ровно ту строку, что в running-config."""
+    if not routes:
+        raise ValidationError("Не выбрано ни одного статического маршрута.")
+    cmds: list[str] = []
+    for vrf in dict.fromkeys(r.vrf for r in routes):
+        cmds += _in_vrf(vrf, [f"no ip route {r.line}" for r in routes if r.vrf == vrf])
+    return cmds
+
+
+# --------------------------------------------------------------------------- L2-безопасность
+
+
+PSEC_MAX_RANGE = (1, 1025)
+
+
+def _storm_level(text: str) -> str:
+    try:
+        v = float(str(text).replace(",", ".").strip())
+    except ValueError:
+        raise ValidationError(f"Storm control: «{text}» — не число (процент полосы, например 1 или 0.5).") from None
+    if not 0 <= v <= 100:
+        raise ValidationError("Storm control: уровень 0–100 % полосы.")
+    return f"{v:.2f}"
+
+
+def port_protection(ports: list, current: dict, changes: dict, features: set[str]) -> list[str]:
+    """ports — Port из снимка; current — PortSec по имени порта; changes — только поля,
+    которые нужно привести к заданному значению (отсутствующий ключ — не менять).
+    Для каждого порта отправляются только реально отличающиеся настройки."""
+    from .security import PSEC_VIOLATIONS, PortSec
+
+    if not ports:
+        raise ValidationError("Не выбрано ни одного порта.")
+    bad = [p.name for p in ports if not EDITABLE_PORT_RE.match(p.name)]
+    if bad:
+        raise ValidationError("Эти интерфейсы нельзя менять: " + ", ".join(bad))
+    members = [p.name for p in ports if p.channel]
+    if members:
+        raise ValidationError("Участники port-channel настраиваются через сам port-channel: " + ", ".join(members))
+    routed = [p.name for p in ports if p.mode == "routed"]
+    if routed:
+        raise ValidationError("Защита L2 не применяется к routed-портам: " + ", ".join(routed))
+    storm = {k: (_storm_level(v) if str(v).strip() else "") for k, v in changes.get("storm", {}).items()}
+    if "psec_max" in changes and changes["psec_max"] is not None:
+        lo, hi = PSEC_MAX_RANGE
+        if not lo <= int(changes["psec_max"]) <= hi:
+            raise ValidationError(f"Port-security: максимум MAC {lo}–{hi}.")
+    if changes.get("psec_violation", "") not in ("",) + PSEC_VIOLATIONS:
+        raise ValidationError("Port-security: неизвестное действие при нарушении.")
+
+    cmds: list[str] = []
+    need_psec = need_dhcp = False
+    for p in ports:
+        ps = current.get(p.name) or PortSec(p.name)
+        body: list[str] = []
+        if "stp_type" in changes:
+            want = changes["stp_type"]
+            if want == "edge" and p.mode == "trunk":
+                want = "edge trunk"
+            if want != ps.stp_type:
+                body.append(f"spanning-tree port type {want}" if want else "no spanning-tree port type")
+        for key in ("bpduguard", "bpdufilter"):
+            if key in changes and changes[key] != getattr(ps, key):
+                want = changes[key]
+                body.append(f"spanning-tree {key} {want}" if want else f"no spanning-tree {key}")
+        if "guard" in changes and changes["guard"] != ps.guard:
+            body.append(f"spanning-tree guard {changes['guard']}" if changes["guard"] else "no spanning-tree guard")
+        for kind, level in storm.items():
+            cur = ps.storm.get(kind, "")
+            if level != (f"{float(cur):.2f}" if cur else ""):
+                body.append(f"storm-control {kind} level {level}" if level else f"no storm-control {kind} level")
+        psec_on = changes.get("psec", ps.psec)
+        if psec_on and not ps.psec:
+            body.append("switchport port-security")
+            need_psec = True
+        if psec_on:
+            if "psec_max" in changes:
+                want = changes["psec_max"] or 1
+                if want != ps.max_macs:
+                    body.append(f"switchport port-security maximum {want}")
+            if "psec_violation" in changes:
+                want = changes["psec_violation"] or "shutdown"
+                if want != ps.violation:
+                    body.append(f"switchport port-security violation {want}")
+            if "psec_sticky" in changes and changes["psec_sticky"] != ps.psec_sticky:
+                body.append(("" if changes["psec_sticky"] else "no ") + "switchport port-security mac-address sticky")
+        elif ps.psec:
+            body.append("no switchport port-security")
+        for key, line in (("dhcp_trust", "ip dhcp snooping trust"), ("arp_trust", "ip arp inspection trust")):
+            if key in changes and changes[key] != getattr(ps, key):
+                body.append(line if changes[key] else f"no {line}")
+                need_dhcp = need_dhcp or changes[key]
+        if body:
+            cmds.append(f"interface {p.name}")
+            cmds += [f"  {c}" for c in body]
+    pre = []
+    if need_psec and "port-security" not in features:
+        pre.append("feature port-security")
+    if need_dhcp and "dhcp" not in features:
+        pre.append("feature dhcp")
+    return pre + cmds
+
+
+def err_recover(ports: list[str]) -> list[str]:
+    """Вывести порт из err-disabled: shutdown / no shutdown."""
+    return _per_port(ports, ["shutdown", "no shutdown"])
+
+
+STP_MODES = {"rapid-pvst": "Rapid PVST+ (по умолчанию)", "mst": "MST"}
+
+
+def stp_priority(vlans: list[int], priority: int | None) -> list[str]:
+    """priority=None — вернуть значение по умолчанию (32768)."""
+    if not vlans:
+        raise ValidationError("Не выбрано ни одного VLAN.")
+    spec = compress_vlans([check_vlan_id(v) for v in vlans])
+    if priority is None:
+        return [f"no spanning-tree vlan {spec} priority"]
+    if priority % 4096 or not 0 <= priority <= 61440:
+        raise ValidationError("Приоритет моста: 0–61440, кратно 4096.")
+    return [f"spanning-tree vlan {spec} priority {priority}"]
+
+
+def stp_globals(cur, mode: str, bpduguard_default: bool, bpdufilter_default: bool,
+                loopguard_default: bool, causes: set[str], interval: int) -> list[str]:
+    from .security import ERRDISABLE_CAUSES
+
+    cmds: list[str] = []
+    if mode not in STP_MODES:
+        raise ValidationError(f"Неизвестный режим STP: {mode}")
+    if mode != cur.stp_mode:
+        cmds.append(f"spanning-tree mode {mode}")
+    for flag, old, line in (
+        (bpduguard_default, cur.bpduguard_default, "spanning-tree port type edge bpduguard default"),
+        (bpdufilter_default, cur.bpdufilter_default, "spanning-tree port type edge bpdufilter default"),
+        (loopguard_default, cur.loopguard_default, "spanning-tree loopguard default"),
+    ):
+        if flag != old:
+            cmds.append(line if flag else f"no {line}")
+    unknown = set(causes) - set(ERRDISABLE_CAUSES)
+    if unknown:
+        raise ValidationError("Неизвестные причины errdisable: " + ", ".join(sorted(unknown)))
+    for c in sorted(set(causes) - cur.errdisable_causes):
+        cmds.append(f"errdisable recovery cause {c}")
+    for c in sorted(cur.errdisable_causes - set(causes)):
+        cmds.append(f"no errdisable recovery cause {c}")
+    if not 30 <= int(interval) <= 65535:
+        raise ValidationError("Интервал восстановления: 30–65535 секунд.")
+    if int(interval) != cur.errdisable_interval:
+        cmds.append(f"errdisable recovery interval {int(interval)}")
+    return cmds
+
+
+def dhcp_settings(cur, snooping: bool, vlans: list[int], arp_vlans: list[int]) -> list[str]:
+    """DHCP snooping и Dynamic ARP Inspection: только разница с текущей конфигурацией."""
+    vlans = [check_vlan_id(v) for v in vlans]
+    arp_vlans = [check_vlan_id(v) for v in arp_vlans]
+    cmds: list[str] = []
+    if snooping != cur.dhcp_snooping:
+        cmds.append("ip dhcp snooping" if snooping else "no ip dhcp snooping")
+    for new, old, line in ((vlans, cur.dhcp_vlans, "ip dhcp snooping vlan"),
+                           (arp_vlans, cur.arp_vlans, "ip arp inspection vlan")):
+        add = sorted(set(new) - set(old))
+        rem = sorted(set(old) - set(new))
+        if add:
+            cmds.append(f"{line} {compress_vlans(add)}")
+        if rem:
+            cmds.append(f"no {line} {compress_vlans(rem)}")
+    if cmds and "dhcp" not in cur.features:
+        cmds.insert(0, "feature dhcp")
+    return cmds
+
+
+def static_mac_add(mac: str, vlan: int | str, iface: str) -> list[str]:
+    from .security import normalize_mac
+
+    try:
+        m = normalize_mac(mac)
+    except ValueError:
+        raise ValidationError(f"«{mac}» — не MAC-адрес.") from None
+    if int(m[:2], 16) & 1:
+        raise ValidationError(f"{m} — групповой (multicast) адрес, его нельзя закрепить за портом.")
+    if m == "0000.0000.0000":
+        raise ValidationError("Нулевой MAC-адрес.")
+    check_ports([iface])
+    return [f"mac address-table static {m} vlan {check_vlan_id(vlan)} interface {iface}"]
+
+
+def static_mac_delete(entries: list[tuple[str, int | str, str]]) -> list[str]:
+    if not entries:
+        raise ValidationError("Не выбрано ни одного статического адреса.")
+    return ["no " + static_mac_add(mac, vlan, iface)[0] for mac, vlan, iface in entries]
+
+
+def merge_blocks(cmds: list[str]) -> list[str]:
+    """Убирает повторный `interface X`, если предыдущий блок был о том же интерфейсе."""
+    out: list[str] = []
+    current = None
+    for c in cmds:
+        if not c.startswith(" "):
+            if c.startswith("interface ") and c == current:
+                continue
+            current = c if c.startswith("interface ") else None
+        out.append(c)
+    return out
 
 
 def strip_indent(cmds: list[str]) -> list[str]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass, field
 
@@ -138,6 +139,10 @@ class Snapshot:
     stats: dict[str, "PortStats"] = field(default_factory=dict)
     port_channels: list["PortChannel"] = field(default_factory=list)
     lacp_enabled: bool | None = None  # None — не удалось определить
+    l3: list["L3Interface"] = field(default_factory=list)
+    l3_error: str = ""
+    vrfs: list[str] = field(default_factory=list)
+    svi_enabled: bool | None = None  # feature interface-vlan
 
     def neighbors_by_port(self) -> dict[str, list[LldpNeighbor]]:
         out: dict[str, list[LldpNeighbor]] = {}
@@ -546,6 +551,400 @@ def parse_vlans(body: dict) -> list[Vlan]:
     return sorted(out, key=lambda v: v.id)
 
 
+# --------------------------------------------------------------------------- L3-интерфейсы
+
+
+L3_KINDS = {"svi": "SVI (VLAN)", "loopback": "Loopback", "mgmt": "Management",
+            "routed": "Routed-порт", "other": "Другой"}
+_L3_ORDER = ["mgmt", "loopback", "svi", "routed", "other"]
+
+
+def l3_kind(name: str) -> str:
+    n = name.lower()
+    if n.startswith("vlan"):
+        return "svi"
+    if n.startswith("loopback"):
+        return "loopback"
+    if n.startswith("mgmt"):
+        return "mgmt"
+    if n.startswith(("ethernet", "port-channel")):
+        return "routed"
+    return "other"
+
+
+@dataclass
+class IpAddress:
+    address: str
+    masklen: int
+    secondary: bool = False
+
+    @property
+    def cidr(self) -> str:
+        return f"{self.address}/{self.masklen}"
+
+
+@dataclass
+class L3Interface:
+    name: str
+    vrf: str = "default"
+    addresses: list[IpAddress] = field(default_factory=list)
+    admin_up: bool = True
+    oper: str = ""          # up / down / причина
+    description: str = ""
+    mtu: int | None = None
+
+    @property
+    def kind(self) -> str:
+        return l3_kind(self.name)
+
+    @property
+    def is_up(self) -> bool:
+        return self.oper.lower() == "up"
+
+    @property
+    def editable(self) -> bool:
+        # mgmt0 только просмотр: через него обычно идёт само подключение.
+        return self.kind in ("svi", "loopback", "routed")
+
+    @property
+    def deletable(self) -> bool:
+        return self.kind in ("svi", "loopback")
+
+    @property
+    def primary(self) -> IpAddress | None:
+        return next((a for a in self.addresses if not a.secondary), None)
+
+    @property
+    def secondaries(self) -> list[IpAddress]:
+        return [a for a in self.addresses if a.secondary]
+
+    @property
+    def addr_summary(self) -> str:
+        return ", ".join(a.cidr for a in self.addresses)
+
+
+def _addr(r: dict, secondary: bool) -> IpAddress | None:
+    """Адрес из строки NX-OS: prefix/masklen, у вторичных — prefix1/masklen1 и т.п."""
+    ip = next((str(v) for k, v in r.items() if k.startswith("prefix") and v), "")
+    ln = next((_int(v) for k, v in r.items() if k.startswith("masklen") and _int(v) is not None), None)
+    if not ip or ln is None or ip in ("0.0.0.0", "--"):
+        return None
+    return IpAddress(ip, ln, secondary)
+
+
+def parse_ip_interfaces(body: dict) -> dict[str, L3Interface]:
+    """`show ip interface vrf all`. VRF бывает в самой строке (vrf-name-out) или в
+    параллельной таблице TABLE_vrf — поддерживаем оба варианта."""
+    intfs = rows(body, "TABLE_intf", "ROW_intf")
+    vrf_rows = rows(body, "TABLE_vrf", "ROW_vrf")
+    out: dict[str, L3Interface] = {}
+    for i, r in enumerate(intfs):
+        name = normalize_ifname(str(r.get("intf-name", "") or ""))
+        if not name:
+            continue
+        vrf = str(r.get("vrf-name-out") or "")
+        if not vrf and vrf_rows:
+            src = vrf_rows[i] if len(vrf_rows) == len(intfs) else vrf_rows[0] if len(vrf_rows) == 1 else {}
+            vrf = str(src.get("vrf-name-out", "") or "")
+        if not vrf:
+            vrf = "management" if name.startswith("mgmt") else "default"
+        it = L3Interface(name=name, vrf=vrf)
+        a = _addr(r, False)
+        if a:
+            it.addresses.append(a)
+        for sr in rows(r, "TABLE_secondary_address", "ROW_secondary_address"):
+            a = _addr(sr, True)
+            if a:
+                it.addresses.append(a)
+        it.admin_up = str(r.get("admin-state", "") or "").lower() != "down"
+        proto = str(r.get("proto-state", "") or "").lower()
+        link = str(r.get("link-state", "") or "").lower()
+        it.oper = "up" if proto == "up" else (link if link and link != "up" else proto or "down")
+        it.mtu = _int(r.get("mtu"))
+        out[name] = it
+    return out
+
+
+_L3_NAME_RE = re.compile(r"^(vlan\d+|loopback\d+|mgmt\d+)$", re.IGNORECASE)
+
+
+def parse_l3(ip_body: dict, iface_body: dict, ports: list[Port]) -> list[L3Interface]:
+    """L3-интерфейсы: всё из show ip interface, плюс SVI/loopback/mgmt без адресов
+    из show interface и routed-порты из списка портов."""
+    found = parse_ip_interfaces(ip_body)
+    for r in rows(iface_body, "TABLE_interface", "ROW_interface"):
+        name = normalize_ifname(str(r.get("interface", "")).strip())
+        if not name or not (_L3_NAME_RE.match(name) or name in found):
+            continue
+        it = found.get(name)
+        if it is None:
+            it = found[name] = L3Interface(name=name, vrf="management" if name.startswith("mgmt") else "default")
+            admin = str(_first(r, "svi_admin_state", "admin_state") or "").lower()
+            it.admin_up = admin not in ("down", "admin-down", "disabled")
+            state = str(_first(r, "svi_line_proto", "state") or "").lower()
+            it.oper = "up" if state == "up" else state or "down"
+        it.description = str(_first(r, "svi_desc", "desc", "eth_desc") or "").strip()
+        it.mtu = it.mtu or _int(_first(r, "svi_mtu", "eth_mtu", "loop_mtu"))
+    for p in ports:
+        if p.mode == "routed" and EDITABLE_PORT_RE.match(p.name) and p.name not in found:
+            found[p.name] = L3Interface(name=p.name)
+        it = found.get(p.name)
+        if it is not None:
+            it.description = it.description or (p.description if p.description != "--" else "")
+            it.mtu = it.mtu or p.mtu
+            if p.editable:
+                it.admin_up = p.admin_up
+            if not it.oper:
+                it.oper = "up" if p.state == "connected" else p.state or "down"
+    return sorted(found.values(), key=lambda x: (_L3_ORDER.index(x.kind), natural_key(x.name)))
+
+
+def vrf_sort_key(name: str):
+    return (name != "default", name != "management", name)
+
+
+def parse_vrfs(body: dict) -> list[str]:
+    names = {str(r.get("vrf_name", "") or "") for r in rows(body, "TABLE_vrf", "ROW_vrf")}
+    names.discard("")
+    return sorted(names, key=vrf_sort_key)
+
+
+# --------------------------------------------------------------------------- маршрутизация
+
+# Флаги строки, как в сетевых утилитах: A — активный (лучший), C — connected,
+# S — static, D — динамический протокол, L — local (адрес самого интерфейса).
+ROUTE_FLAG_HELP = ("A — активный (используется для пересылки)\nC — connected (подсеть интерфейса)\n"
+                   "S — статический\nD — динамический (OSPF, BGP, EIGRP…)\nL — local (адрес самого коммутатора)")
+
+
+@dataclass
+class RouteEntry:
+    vrf: str
+    prefix: str
+    nexthop: str = ""
+    iface: str = ""
+    pref: int | None = None      # административная дистанция
+    metric: int | None = None
+    protocol: str = ""          # static, direct, local, ospf-1, bgp-65000, hsrp …
+    uptime: str = ""
+    best: bool = True
+    inactive: bool = False      # статика из конфигурации, которой нет в таблице
+    name: str = ""              # имя статического маршрута из конфигурации
+
+    @property
+    def proto_base(self) -> str:
+        return self.protocol.split("-")[0].lower()
+
+    @property
+    def is_static(self) -> bool:
+        return self.proto_base == "static"
+
+    @property
+    def flags(self) -> str:
+        base = self.proto_base
+        kind = {"static": "S", "direct": "C", "local": "L", "hsrp": "C", "vrrp": "C"}.get(base, "D")
+        return ("A" if self.best and not self.inactive else "") + kind
+
+    @property
+    def network(self) -> ipaddress.IPv4Network | None:
+        try:
+            return ipaddress.IPv4Network(self.prefix, strict=False)
+        except ValueError:
+            return None
+
+
+@dataclass
+class StaticRoute:
+    """Строка `ip route …` из running-config (как есть — для точного удаления)."""
+    vrf: str
+    prefix: str
+    nexthop: str = ""
+    iface: str = ""
+    pref: int | None = None
+    name: str = ""
+    tag: str = ""
+    line: str = ""              # текст после "ip route "
+
+    @property
+    def target(self) -> str:
+        return " ".join(x for x in (self.iface, self.nexthop) if x)
+
+
+def format_uptime(text: str) -> str:
+    """ISO 8601 (P1DT2H3M4S) → «1d 02:03:04»; остальное — как есть."""
+    m = re.fullmatch(r"P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", str(text or ""))
+    if not m or not any(m.groups()):
+        return str(text or "")
+    w, d, h, mi, sec = (int(x or 0) for x in m.groups())
+    days = w * 7 + d
+    return (f"{days}d " if days else "") + f"{h:02d}:{mi:02d}:{sec:02d}"
+
+
+def parse_routes(body: dict) -> list[RouteEntry]:
+    """`show ip route vrf all`: TABLE_vrf → TABLE_addrf → TABLE_prefix → TABLE_path."""
+    out = []
+    for v in rows(body, "TABLE_vrf", "ROW_vrf"):
+        vrf = str(v.get("vrf-name-out", "") or "default")
+        for af in rows(v, "TABLE_addrf", "ROW_addrf"):
+            if str(af.get("addrf", "ipv4")).lower() not in ("ipv4", ""):
+                continue
+            for pr in rows(af, "TABLE_prefix", "ROW_prefix"):
+                prefix = str(pr.get("ipprefix", "") or "")
+                if not prefix:
+                    continue
+                for path in rows(pr, "TABLE_path", "ROW_path") or [{}]:
+                    best = str(path.get("ubest", "true")).lower() == "true"
+                    nh = str(path.get("ipnexthop", "") or "")
+                    out.append(RouteEntry(
+                        vrf=vrf, prefix=prefix,
+                        nexthop="" if nh in ("0.0.0.0", "--") else nh,
+                        iface=normalize_ifname(str(path.get("ifname", "") or "")),
+                        pref=_int(path.get("pref")), metric=_int(path.get("metric")),
+                        protocol=str(path.get("clientname", "") or ""),
+                        uptime=format_uptime(path.get("uptime", "")), best=best,
+                    ))
+    return sorted(out, key=route_sort_key)
+
+
+def route_sort_key(r) -> tuple:
+    net = ipaddress.IPv4Network(r.prefix, strict=False) if _is_net(r.prefix) else None
+    return (vrf_sort_key(r.vrf), int(net.network_address) if net else 0, net.prefixlen if net else 0, r.nexthop)
+
+
+def _is_net(text: str) -> bool:
+    try:
+        ipaddress.IPv4Network(text, strict=False)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.IPv4Address(text)
+        return True
+    except ValueError:
+        return False
+
+
+def parse_static_line(vrf: str, rest: str) -> StaticRoute | None:
+    """rest — всё после "ip route ": prefix [iface] [nexthop] [name X] [tag N] [pref]."""
+    tokens = rest.split()
+    if not tokens:
+        return None
+    prefix = tokens[0]
+    if len(tokens) > 1 and _is_ip(tokens[1]) and "/" not in prefix:
+        prefix, tokens = f"{prefix}/{ipaddress.IPv4Network(f'0.0.0.0/{tokens[1]}').prefixlen}", tokens[1:]
+    r = StaticRoute(vrf=vrf, prefix=prefix, line=rest.strip())
+    i = 1
+    if i < len(tokens) and not _is_ip(tokens[i]) and tokens[i] not in ("name", "tag", "track"):
+        r.iface = normalize_ifname(tokens[i])
+        i += 1
+    if i < len(tokens) and _is_ip(tokens[i].split("/")[0]):
+        r.nexthop = tokens[i]
+        i += 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("name", "tag", "track", "vrf") and i + 1 < len(tokens):
+            if t == "name":
+                r.name = tokens[i + 1]
+            elif t == "tag":
+                r.tag = tokens[i + 1]
+            i += 2
+            continue
+        if t.isdigit():
+            r.pref = int(t)
+        i += 1
+    return r
+
+
+def parse_static_routes(config: str) -> list[StaticRoute]:
+    """Статические маршруты из running-config: глобальные и внутри `vrf context X`."""
+    out = []
+    vrf = "default"
+    for line in (config or "").splitlines():
+        if not line.strip() or line.startswith("!"):
+            continue
+        if not line.startswith(" "):
+            m = re.match(r"vrf context (\S+)", line)
+            vrf = m.group(1) if m else "default"
+            if line.startswith("ip route "):
+                r = parse_static_line("default", line[len("ip route "):])
+                if r:
+                    out.append(r)
+            continue
+        m = re.match(r"\s+ip route (.+)", line)
+        if m and vrf != "default":
+            r = parse_static_line(vrf, m.group(1))
+            if r:
+                out.append(r)
+    return sorted(out, key=route_sort_key)
+
+
+@dataclass
+class Routing:
+    routes: list[RouteEntry] = field(default_factory=list)
+    statics: list[StaticRoute] = field(default_factory=list)
+
+    def static_for(self, r: RouteEntry) -> StaticRoute | None:
+        """Строка конфигурации, которой соответствует статический маршрут в таблице."""
+        if not r.is_static:
+            return None
+        cands = [s for s in self.statics if s.vrf == r.vrf and _same_net(s.prefix, r.prefix)]
+        exact = [s for s in cands if (s.nexthop.split("/")[0] == r.nexthop if s.nexthop else
+                                      s.iface == r.iface)]
+        return (exact or cands or [None])[0]
+
+    def inactive_statics(self) -> list[StaticRoute]:
+        """Статика из конфигурации, которой нет в таблице (next-hop недостижим)."""
+        active = {(r.vrf, str(r.network), r.nexthop) for r in self.routes if r.is_static}
+        out = []
+        for s in self.statics:
+            net = ipaddress.IPv4Network(s.prefix, strict=False) if _is_net(s.prefix) else None
+            if (s.vrf, str(net), s.nexthop.split("/")[0]) not in active:
+                out.append(s)
+        return out
+
+    def rows(self) -> list[RouteEntry]:
+        """Таблица маршрутов плюс неактивная статика — для окна «Маршруты»."""
+        out = []
+        for r in self.routes:
+            st = self.static_for(r)
+            out.append(r if st is None else RouteEntry(**{**r.__dict__, "name": st.name}))
+        for s in self.inactive_statics():
+            out.append(RouteEntry(vrf=s.vrf, prefix=str(ipaddress.IPv4Network(s.prefix, strict=False)),
+                                  nexthop=s.nexthop, iface=s.iface, pref=s.pref or 1, protocol="static",
+                                  best=False, inactive=True, name=s.name))
+        return sorted(out, key=route_sort_key)
+
+    def static_of(self, r: RouteEntry) -> StaticRoute | None:
+        """Строка конфигурации для строки окна (активной или неактивной)."""
+        if r.inactive:
+            return next((s for s in self.inactive_statics() if s.vrf == r.vrf and _same_net(s.prefix, r.prefix)
+                         and s.nexthop == r.nexthop and s.iface == r.iface), None)
+        return self.static_for(r)
+
+    def lookup(self, ip: str, vrf: str, allow_default: bool = True) -> list[RouteEntry]:
+        """Longest prefix match: маршруты, по которым уйдёт пакет на ip."""
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            return []
+        hits = [r for r in self.routes if r.vrf == vrf and r.best and r.network and addr in r.network
+                and (allow_default or r.network.prefixlen > 0)]
+        if not hits:
+            return []
+        longest = max(r.network.prefixlen for r in hits)
+        return [r for r in hits if r.network.prefixlen == longest]
+
+
+def _same_net(a: str, b: str) -> bool:
+    try:
+        return ipaddress.IPv4Network(a, strict=False) == ipaddress.IPv4Network(b, strict=False)
+    except ValueError:
+        return a == b
+
+
 def parse_version(body: dict) -> SwitchInfo:
     return SwitchInfo(
         hostname=str(body.get("host_name", "") or ""),
@@ -582,9 +981,23 @@ class NexusClient:
         except CommandError:
             pass
         try:
-            snap.lacp_enabled = parse_feature(self.transport.show(["show feature"])[0], "lacp")
+            features = self.transport.show(["show feature"])[0]
+            snap.lacp_enabled = parse_feature(features, "lacp")
+            snap.svi_enabled = parse_feature(features, "interface-vlan")
         except CommandError:
             pass
+        # IP-адреса собственных интерфейсов (SVI, loopback, mgmt0, routed-порты).
+        try:
+            ip_body = self.transport.show(["show ip interface vrf all"])[0]
+        except CommandError as e:
+            ip_body = {}
+            snap.l3_error = f"show ip interface: {e.message.splitlines()[0] if e.message else e}"
+        snap.l3 = parse_l3(ip_body, iface, snap.ports)
+        try:
+            snap.vrfs = parse_vrfs(self.transport.show(["show vrf"])[0])
+        except CommandError:
+            pass
+        snap.vrfs = sorted(set(snap.vrfs) | {i.vrf for i in snap.l3} | {"default"}, key=vrf_sort_key)
         try:
             jumbo = parse_jumbomtu(self.transport.show_text("show running-config all | include jumbomtu"))
             if jumbo:
@@ -609,6 +1022,143 @@ class NexusClient:
 
     def transceivers(self) -> list[Transceiver]:
         return parse_transceivers(self.transport.show(["show interface transceiver details"])[0])
+
+    def routing(self) -> Routing:
+        routes = parse_routes(self.transport.show(["show ip route vrf all"])[0])
+        statics = parse_static_routes(self.running_config())
+        return Routing(routes, statics)
+
+    def security(self):
+        """Настройки L2-безопасности (running-config), корни STP и DHCP binding."""
+        from .security import SecurityInfo, parse_dhcp_bindings, parse_security_config, parse_stp_root
+
+        info = SecurityInfo(parse_security_config(self.running_config()))
+        try:
+            info.stp = parse_stp_root(self.transport.show_text("show spanning-tree root"))
+        except CommandError as e:
+            info.stp_error = e.message.splitlines()[0] if e.message else str(e)
+        if "dhcp" in info.config.features:
+            try:
+                info.bindings = parse_dhcp_bindings(self.transport.show_text("show ip dhcp snooping binding"))
+            except CommandError as e:
+                info.bindings_error = e.message.splitlines()[0] if e.message else str(e)
+        return info
+
+    # ------------------------------------------------------------------ где адрес
+
+    def arp_table(self):
+        from .locate import parse_arp
+
+        return parse_arp(self.transport.show(["show ip arp vrf all"])[0])
+
+    def mac_move_log(self):
+        """Перескоки MAC из журнала (%L2FM-…-L2FM_MAC_MOVE)."""
+        from .locate import parse_mac_moves
+
+        return parse_mac_moves(self.transport.show_text("show logging logfile | include MAC_MOVE"))
+
+    # ------------------------------------------------------------------ checkpoint / откат
+
+    def feature_enabled(self, name: str) -> bool | None:
+        return parse_feature(self.transport.show(["show feature"])[0], name)
+
+    def checkpoints(self):
+        from .rollback import parse_checkpoints
+
+        return parse_checkpoints(self.transport.show_text("show checkpoint summary"))
+
+    def checkpoint_create(self, name: str, description: str = "") -> None:
+        from .rollback import create_cmd
+
+        self.transport.show_text(create_cmd(name, description))
+
+    def checkpoint_delete(self, name: str) -> None:
+        from .rollback import delete_cmd
+
+        self.transport.show_text(delete_cmd(name))
+
+    def checkpoint_diff(self, name: str) -> str:
+        from .rollback import diff_cmd
+
+        return self.transport.show_text(diff_cmd(name))
+
+    def rollback_to(self, name: str) -> str:
+        from .rollback import rollback_cmd, rollback_failed
+
+        cmd = rollback_cmd(name)
+        out = self.transport.show_text(cmd)
+        err = rollback_failed(out)
+        if err:
+            raise CommandError(cmd, out.strip() or err)
+        return out
+
+    def arm_rollback(self, minutes: int, title: str = ""):
+        """Checkpoint + задача отката через `minutes` минут. Ничего не меняет, если не получилось."""
+        from datetime import datetime
+
+        from .commands import strip_indent
+        from .rollback import (
+            PendingRollback, RollbackError, cancel_cmds, checkpoint_name, parse_clock, schedule_cmds,
+            schedule_time,
+        )
+
+        try:
+            clock = parse_clock(self.transport.show_text("show clock"))
+        except CommandError as e:
+            raise RollbackError(f"не удалось прочитать часы коммутатора: {e.message}") from e
+        if clock is None:
+            raise RollbackError("не удалось разобрать вывод show clock.")
+        try:
+            sched = bool(self.feature_enabled("scheduler"))
+        except CommandError:
+            sched = False
+        try:
+            existing = {c.name for c in self.checkpoints()}
+        except CommandError:
+            existing = set()
+        base = cp = checkpoint_name(datetime.now())
+        n = 1
+        while cp in existing:
+            n += 1
+            cp = f"{base}-{n}"
+        try:
+            self.checkpoint_create(cp, "nexusgui auto-rollback point")
+        except CommandError as e:
+            raise RollbackError(f"не удалось создать checkpoint: {e.message}") from e
+        at = schedule_time(clock, minutes)
+        try:
+            self.apply(strip_indent(schedule_cmds(cp, at, sched)))
+        except CommandError as e:
+            for cleanup in (lambda: self.apply(cancel_cmds(sched)), lambda: self.checkpoint_delete(cp)):
+                try:
+                    cleanup()
+                except Exception:  # noqa: BLE001 - уборка по возможности
+                    pass
+            raise RollbackError(f"не удалось настроить задачу scheduler: {e.command}: {e.message}") from e
+        return PendingRollback(cp, datetime.now() + (at - clock), at, sched, title)
+
+    def confirm_rollback(self, pending) -> None:
+        """Изменение подтверждено: снять задачу отката, удалить служебный checkpoint."""
+        from .rollback import cancel_cmds
+
+        self.apply(cancel_cmds(pending.scheduler_was_enabled))
+        try:
+            self.checkpoint_delete(pending.checkpoint)
+        except CommandError:
+            pass
+
+    def rollback_pending(self, pending) -> str:
+        """Откатить сейчас. Задача и feature scheduler появились после checkpoint — откат уберёт и их."""
+        from .rollback import cancel_cmds, leftover_job
+
+        out = self.rollback_to(pending.checkpoint)
+        if leftover_job(self.running_config()):
+            self.apply(cancel_cmds(pending.scheduler_was_enabled))
+        try:
+            self.checkpoint_delete(pending.checkpoint)
+        except CommandError:
+            pass
+        return out
 
     def running_config(self) -> str:
         return self.transport.show_text("show running-config")

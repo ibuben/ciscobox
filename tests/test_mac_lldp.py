@@ -56,7 +56,7 @@ def test_demo_mac_and_lldp_follow_port_state():
     client.apply(C.strip_indent(C.port_admin(["Ethernet1/1", "Ethernet1/49"], False)))
     snap = client.snapshot()
     assert "Ethernet1/49" not in snap.neighbors_by_port()
-    assert not any(e.port == "Ethernet1/1" for e in client.mac_table())
+    assert not any(e.port == "Ethernet1/1" and e.type == "dynamic" for e in client.mac_table())
 
 
 def test_lldp_disabled_does_not_break_snapshot():

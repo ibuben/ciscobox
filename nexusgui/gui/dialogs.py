@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -162,10 +163,14 @@ class ConnectDialog(QDialog):
 class ConfirmDialog(QDialog):
     """Показывает команды, которые будут отправлены, и предупреждения."""
 
-    def __init__(self, title: str, commands: list[str], warnings: list[str] | None = None, parent=None):
+    def __init__(self, title: str, commands: list[str], warnings: list[str] | None = None, parent=None,
+                 rollback: tuple[bool, int, str | None] | None = None):
+        """rollback = (включён по умолчанию, минуты, название ожидающего изменения или None)."""
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(560, 420)
+        self.resize(560, 440)
+        self.auto_rollback: QCheckBox | None = None
+        self.rollback_minutes = QSpinBox(minimum=2, maximum=60, suffix=" мин")
         lay = QVBoxLayout(self)
         for w in warnings or []:
             lbl = QLabel("⚠ " + w)
@@ -178,6 +183,27 @@ class ConfirmDialog(QDialog):
         text.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
         lay.addWidget(text)
         lay.addWidget(QLabel("В startup-config изменения попадут только после «Сохранить конфигурацию»."))
+        if rollback is not None:
+            on, minutes, waiting = rollback
+            self.rollback_minutes.setValue(minutes)
+            self.auto_rollback = QCheckBox("Автооткат, если не подтвердить изменение в течение")
+            self.auto_rollback.setChecked(on and waiting is None)
+            row = QHBoxLayout()
+            row.addWidget(self.auto_rollback)
+            row.addWidget(self.rollback_minutes)
+            row.addStretch(1)
+            lay.addLayout(row)
+            if waiting is not None:
+                self.auto_rollback.setEnabled(False)
+                self.rollback_minutes.setEnabled(False)
+                hint = QLabel(f"Ещё не подтверждено изменение «{waiting}». Если его откатить, отменится и это.")
+                hint.setStyleSheet("color: #b00020")
+            else:
+                hint = QLabel("Перед изменением на коммутаторе создаётся checkpoint. Если после изменения "
+                              "связь пропадёт и подтвердить будет нельзя, коммутатор сам вернёт конфигурацию.")
+                hint.setStyleSheet("color: gray")
+            hint.setWordWrap(True)
+            lay.addWidget(hint)
         lay.addWidget(_buttons(self, "Применить"))
 
 
@@ -211,10 +237,11 @@ def _ports_label(ports: list[Port]) -> QLabel:
 
 
 class DescriptionDialog(ValidatingDialog):
-    def __init__(self, ports: list[Port], parent=None):
+    def __init__(self, ports: list[Port], parent=None, build_fn=None, title: str = "Описание порта"):
         super().__init__(parent)
         self.ports = ports
-        self.setWindowTitle("Описание порта")
+        self.build_fn = build_fn or C.port_description
+        self.setWindowTitle(title)
         self.setMinimumWidth(420)
         self.edit = QLineEdit(ports[0].description if len(ports) == 1 else "")
         self.edit.setPlaceholderText("пусто = удалить описание")
@@ -225,7 +252,7 @@ class DescriptionDialog(ValidatingDialog):
         lay.addWidget(_buttons(self, "Далее"))
 
     def build(self):
-        return C.port_description([p.name for p in self.ports], self.edit.text())
+        return self.build_fn([p.name for p in self.ports], self.edit.text())
 
 
 class AccessVlanDialog(ValidatingDialog):
@@ -525,3 +552,139 @@ class VlanDialog(ValidatingDialog):
         if self.vlan:
             return C.vlan_rename(self.vlan.id, self.name.text())
         return C.vlan_create(self.vid.value(), self.name.text())
+
+
+class L3CreateDialog(ValidatingDialog):
+    """Новый SVI или loopback с адресом."""
+
+    def __init__(self, vlans: list[Vlan], vrfs: list[str], existing: set[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Новый L3-интерфейс")
+        self.setMinimumWidth(440)
+        self.rb_svi = QRadioButton("SVI (interface Vlan)")
+        self.rb_lo = QRadioButton("Loopback")
+        self.rb_svi.setChecked(True)
+        self.vlan = _vlan_combo([v for v in vlans if f"Vlan{v.id}" not in existing])
+        self.lo = QSpinBox()
+        self.lo.setRange(0, 1023)
+        self.lo.setValue(next(n for n in range(1024) if f"loopback{n}" not in existing))
+        self.ip = QLineEdit()
+        self.ip.setPlaceholderText("10.0.10.1/24 или 10.0.10.1 255.255.255.0; пусто — без адреса")
+        self.desc = QLineEdit()
+        self.desc.setMaxLength(254)
+        self.vrf = QComboBox()
+        self.vrf.setEditable(True)
+        self.vrf.addItems([v for v in vrfs if v != "management"] or ["default"])
+        self.up = QCheckBox("Включить (no shutdown)")
+        self.up.setChecked(True)
+        form = QFormLayout(self)
+        form.addRow("Тип:", self.rb_svi)
+        form.addRow("", self.rb_lo)
+        form.addRow("VLAN:", self.vlan)
+        form.addRow("Номер loopback:", self.lo)
+        form.addRow("IP-адрес / маска:", self.ip)
+        form.addRow("Описание:", self.desc)
+        form.addRow("VRF:", self.vrf)
+        form.addRow("", self.up)
+        form.addRow(_buttons(self, "Далее"))
+        self.form = form
+        self.rb_svi.toggled.connect(self._kind_changed)
+        self._kind_changed()
+
+    @property
+    def kind(self) -> str:
+        return "svi" if self.rb_svi.isChecked() else "loopback"
+
+    @property
+    def number(self) -> str:
+        return _combo_vlan(self.vlan) if self.kind == "svi" else str(self.lo.value())
+
+    def _kind_changed(self):
+        svi = self.kind == "svi"
+        self.form.setRowVisible(self.vlan, svi)
+        self.form.setRowVisible(self.lo, not svi)
+
+    @property
+    def name(self) -> str:
+        return C.l3_name(self.kind, self.number)
+
+    @property
+    def cidr(self) -> str:
+        return C.check_ip(self.ip.text()) if self.ip.text().strip() else ""
+
+    def build(self):
+        return C.l3_create(self.kind, self.number, self.ip.text(), self.desc.text(),
+                           self.vrf.currentText(), self.up.isChecked())
+
+
+class StaticRouteDialog(ValidatingDialog):
+    """Новый статический маршрут или правка существующего (static — строка из конфигурации)."""
+
+    def __init__(self, vrfs: list[str], interfaces: list[str], static=None, vrf: str = "default", parent=None):
+        super().__init__(parent)
+        self.static = static
+        self.setWindowTitle("Статический маршрут" if static else "Новый статический маршрут")
+        self.setMinimumWidth(460)
+        self.vrf = QComboBox()
+        self.vrf.setEditable(True)
+        self.vrf.addItems(vrfs or ["default"])
+        self.vrf.setCurrentText(static.vrf if static else vrf)
+        self.prefix = QLineEdit(static.prefix if static else "")
+        self.prefix.setPlaceholderText("10.1.0.0/16, 10.1.0.0 255.255.0.0 или default")
+        self.nexthop = QLineEdit(static.nexthop if static else "")
+        self.nexthop.setPlaceholderText("IP шлюза, например 172.16.0.2")
+        self.iface = QComboBox()
+        self.iface.setEditable(True)
+        self.iface.addItems(["", "Null0"] + interfaces)
+        self.iface.setCurrentText(static.iface if static else "")
+        self.pref = QSpinBox()
+        self.pref.setRange(1, 255)
+        self.pref.setValue((static.pref or 1) if static else 1)
+        self.name = QLineEdit(static.name if static else "")
+        self.name.setMaxLength(50)
+        self.tag = QLineEdit(static.tag if static else "")
+        hint = QLabel("Достаточно шлюза. Интерфейс указывают, если шлюз нужно привязать к нему, "
+                      "или Null0 — чтобы отбрасывать трафик. Дистанция 1 — обычный маршрут, "
+                      "больше 110 — резервный (плавающий).")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray")
+        form = QFormLayout(self)
+        form.addRow("VRF:", self.vrf)
+        form.addRow("Назначение:", self.prefix)
+        form.addRow("Шлюз (next-hop):", self.nexthop)
+        form.addRow("Интерфейс:", self.iface)
+        form.addRow("Дистанция:", self.pref)
+        form.addRow("Имя:", self.name)
+        form.addRow("Tag:", self.tag)
+        form.addRow(hint)
+        form.addRow(_buttons(self, "Далее"))
+
+    @property
+    def vrf_name(self) -> str:
+        return C.check_vrf(self.vrf.currentText())
+
+    @property
+    def prefix_value(self) -> str:
+        return C.check_prefix(self.prefix.text())
+
+    def build(self):
+        add = C.static_add(self.vrf.currentText(), self.prefix.text(), self.nexthop.text(),
+                           self.iface.currentText(), self.pref.value(), self.name.text(), self.tag.text())
+        if not self.static:
+            return add
+        new_line = add[-2 if self.vrf_name != "default" else -1].strip()[len("ip route "):]
+        if self.vrf_name == self.static.vrf and new_line == self.static.line:
+            raise C.ValidationError("Ничего не изменено.")
+        if self.same_route:
+            # Тот же маршрут с другими именем/дистанцией: старую строку нужно убрать первой.
+            return C.static_delete([self.static]) + add
+        # Новый маршрут сначала добавляем, потом убираем старый — без разрыва (make-before-break).
+        return add + C.static_delete([self.static])
+
+    @property
+    def same_route(self) -> bool:
+        s = self.static
+        try:
+            return bool(s) and s.vrf == self.vrf_name and C.check_prefix(s.prefix) == self.prefix_value                 and s.nexthop == self.nexthop.text().strip() and s.iface == self.iface.currentText().strip()
+        except C.ValidationError:
+            return False

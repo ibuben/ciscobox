@@ -68,6 +68,18 @@ def test_port_commands():
     assert C.strip_indent(C.port_description(["Ethernet1/1"], "  "))[-1] == "no description"
 
 
+def test_merge_blocks():
+    cmds = (C.port_description(["Ethernet1/1"], "x") + C.port_access(["Ethernet1/1"], 10)
+            + C.port_admin(["Ethernet1/2"], True))
+    merged = C.strip_indent(C.merge_blocks(cmds))
+    assert merged.count("interface Ethernet1/1") == 1
+    assert merged == ["interface Ethernet1/1", "description x", "switchport", "switchport mode access",
+                      "switchport access vlan 10", "interface Ethernet1/2", "no shutdown"]
+    # другой интерфейс между блоками — заголовок нужен снова
+    cmds = C.port_admin(["Ethernet1/1"], True) + C.port_admin(["Ethernet1/2"], True) + C.port_admin(["Ethernet1/1"], False)
+    assert C.strip_indent(C.merge_blocks(cmds)).count("interface Ethernet1/1") == 2
+
+
 def test_port_validation():
     with pytest.raises(C.ValidationError):
         C.port_admin(["mgmt0"], False)  # mgmt0 трогать нельзя

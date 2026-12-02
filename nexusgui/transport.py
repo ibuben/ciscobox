@@ -267,3 +267,15 @@ def connect(params: ConnectionParams) -> Transport:
     if params.method in ("ssh", "telnet"):
         return CliTransport(params)
     raise ValueError(f"Неизвестный способ подключения: {params.method}")
+
+
+def local_ip_for(host: str) -> str:
+    """Адрес этого ПК, с которого он ходит на host (UDP-сокет без отправки пакетов)."""
+    import socket
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((host, 443))
+            return s.getsockname()[0]
+    except OSError:
+        return ""
