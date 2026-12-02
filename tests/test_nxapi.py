@@ -60,6 +60,12 @@ def test_command_error(monkeypatch):
     assert "Invalid command" in e.value.message
 
 
+def test_show_text_uses_cli_ascii(monkeypatch):
+    t, sent = make(monkeypatch, 200, {"jsonrpc": "2.0", "result": {"msg": "system jumbomtu 9216\n"}, "id": 1})
+    assert t.show_text("show running-config all | include jumbomtu") == "system jumbomtu 9216\n"
+    assert sent["body"][0]["method"] == "cli_ascii"
+
+
 def test_auth_error(monkeypatch):
     t, _ = make(monkeypatch, 401, {})
     with pytest.raises(TransportError, match="логин"):

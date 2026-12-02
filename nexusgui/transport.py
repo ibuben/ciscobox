@@ -66,6 +66,14 @@ class Transport(ABC):
     def show(self, commands: list[str]) -> list[dict]: ...
 
     @abstractmethod
+    def show_text(self, command: str) -> str:
+        """Текстовый вывод команды (для того, что не отдаётся в JSON)."""
+
+    @abstractmethod
+    def run(self, commands: list[str]) -> None:
+        """Команды exec-режима без JSON-вывода (clear counters и т.п.)."""
+
+    @abstractmethod
     def configure(self, commands: list[str]) -> None: ...
 
     @abstractmethod
@@ -94,11 +102,12 @@ class NxapiTransport(Transport):
         if not params.verify_tls:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-    def _call(self, commands: list[str]) -> list:
+    def _call(self, commands: list[str], method: str = "cli") -> list:
+        """Возвращает поле result каждой команды (dict или None)."""
         if not commands:
             return []
         payload = [
-            {"jsonrpc": "2.0", "method": "cli", "params": {"cmd": c, "version": 1}, "id": i}
+            {"jsonrpc": "2.0", "method": method, "params": {"cmd": c, "version": 1}, "id": i}
             for i, c in enumerate(commands, 1)
         ]
         exc = self._requests.exceptions
@@ -133,13 +142,13 @@ class NxapiTransport(Transport):
                 cmd = commands[idx] if 0 <= idx < len(commands) else "?"
                 raise CommandError(cmd, msg)
             res = item.get("result")
-            results.append(res.get("body") if isinstance(res, dict) else None)
+            results.append(res if isinstance(res, dict) else None)
         if resp.status_code >= 400:
             raise TransportError(f"HTTP {resp.status_code}: {resp.text[:300]}")
         return results
 
     def show(self, commands: list[str]) -> list[dict]:
-        bodies = self._call(commands)
+        bodies = [r.get("body") if r else None for r in self._call(commands)]
         out = []
         for cmd, body in zip(commands, bodies):
             if body is None or body == "":
@@ -150,12 +159,20 @@ class NxapiTransport(Transport):
                 raise TransportError(f"Команда «{cmd}» вернула не JSON: {str(body)[:200]}")
         return out
 
+    def show_text(self, command: str) -> str:
+        res = self._call([command], method="cli_ascii")[0] or {}
+        return str(res.get("msg") or res.get("body") or "")
+
+    def run(self, commands: list[str]) -> None:
+        self._call(commands)
+
     def configure(self, commands: list[str]) -> None:
         self._call(commands)
 
     def save_config(self) -> str:
-        body = self._call(["copy running-config startup-config"])[0]
-        return body if isinstance(body, str) else json.dumps(body or "")
+        res = self._call(["copy running-config startup-config"])[0] or {}
+        body = res.get("body") or res.get("msg") or ""
+        return body if isinstance(body, str) else json.dumps(body)
 
     def close(self) -> None:
         self.session.close()
@@ -209,6 +226,16 @@ class CliTransport(Transport):
             except json.JSONDecodeError as e:
                 raise TransportError(f"Команда «{cmd}» вернула не JSON: {text[:200]}") from e
         return out
+
+    def show_text(self, command: str) -> str:
+        raw = self.conn.send_command(command, read_timeout=self.params.timeout * 2)
+        if CLI_ERROR_RE.search(raw):
+            raise CommandError(command, raw)
+        return raw
+
+    def run(self, commands: list[str]) -> None:
+        for cmd in commands:
+            self.show_text(cmd)
 
     def configure(self, commands: list[str]) -> None:
         if not commands:

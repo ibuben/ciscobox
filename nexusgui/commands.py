@@ -157,6 +157,130 @@ def port_trunk(
     return _per_port(ports, body)
 
 
+MTU_MIN, MTU_MAX, MTU_DEFAULT = 576, 9216, 1500
+
+
+def port_mtu(ports: list, mtu: int | str, jumbo_mtu: int = 9216) -> list[str]:
+    """MTU для портов (объекты model.Port).
+
+    Ограничения NX-OS на Nexus 3000/9000:
+    * на L2-портах (access/trunk) MTU может быть только 1500 или system jumbomtu;
+    * участникам port-channel MTU задаётся на самом port-channel.
+    """
+    try:
+        value = int(str(mtu).strip())
+    except ValueError:
+        raise ValidationError(f"«{mtu}» — не число.") from None
+    if not MTU_MIN <= value <= MTU_MAX:
+        raise ValidationError(f"MTU должен быть от {MTU_MIN} до {MTU_MAX}.")
+    members = [f"{p.name} (в {p.channel})" for p in ports if p.channel]
+    if members:
+        raise ValidationError(
+            "Порты входят в port-channel, MTU для них задаётся на самом port-channel: "
+            + ", ".join(members)
+        )
+    if value not in (MTU_DEFAULT, jumbo_mtu):
+        l2 = [p.name for p in ports if p.is_l2]
+        if l2:
+            raise ValidationError(
+                f"На L2-портах MTU может быть только {MTU_DEFAULT} или {jumbo_mtu} "
+                f"(system jumbomtu). L2-порты: {', '.join(l2)}"
+            )
+    return _per_port([p.name for p in ports], [f"mtu {value}"])
+
+
+# --------------------------------------------------------------------------- счётчики
+
+
+def clear_counters(ports: list[str] | None) -> list[str]:
+    """None — сбросить на всех интерфейсах."""
+    if not ports:
+        return ["clear counters"]
+    return [f"clear counters interface {p}" for p in check_ports(ports)]
+
+
+# --------------------------------------------------------------------------- port-channel
+
+PC_MIN, PC_MAX = 1, 4096
+PC_MODES = {"active": "LACP active", "passive": "LACP passive", "on": "статический (без LACP)"}
+ETHERNET_RE = re.compile(r"^Ethernet\d+/\d+(/\d+)?$")
+
+
+def _check_members(ports: list) -> None:
+    if not ports:
+        raise ValidationError("Не выбрано ни одного порта.")
+    bad = [p.name for p in ports if not ETHERNET_RE.match(p.name)]
+    if bad:
+        raise ValidationError("В port-channel можно включать только Ethernet-порты: " + ", ".join(bad))
+    busy = [f"{p.name} (в {p.channel})" for p in ports if p.channel]
+    if busy:
+        raise ValidationError("Порты уже входят в port-channel: " + ", ".join(busy))
+
+
+def member_differences(ports: list) -> list[str]:
+    """Расхождения настроек, из-за которых NX-OS не соберёт порты в один port-channel."""
+    fields = [("режим", lambda p: p.mode), ("MTU", lambda p: p.mtu)]
+    modes = {p.mode for p in ports}
+    if modes == {"access"}:
+        fields.append(("access VLAN", lambda p: p.access_vlan))
+    if modes == {"trunk"}:
+        fields += [("native VLAN", lambda p: p.native_vlan), ("allowed VLAN", lambda p: p.trunk_vlans)]
+    out = []
+    for label, get in fields:
+        values = {get(p) for p in ports}
+        if len(values) > 1:
+            out.append(f"{label}: " + ", ".join(f"{p.name}={get(p)}" for p in ports))
+    return out
+
+
+def pc_create(group: int | str, members: list, mode: str, description: str = "",
+              existing: list[int] | None = None, lacp_enabled: bool | None = True) -> list[str]:
+    try:
+        g = int(str(group).strip())
+    except ValueError:
+        raise ValidationError(f"«{group}» — не номер port-channel.") from None
+    if not PC_MIN <= g <= PC_MAX:
+        raise ValidationError(f"Номер port-channel должен быть от {PC_MIN} до {PC_MAX}.")
+    if g in (existing or []):
+        raise ValidationError(f"port-channel{g} уже существует — используйте «Добавить порты».")
+    if mode not in PC_MODES:
+        raise ValidationError(f"Неизвестный режим {mode}.")
+    _check_members(members)
+    diff = member_differences(members)
+    if diff:
+        raise ValidationError(
+            "Настройки портов различаются, NX-OS не объединит их:\n• " + "\n• ".join(diff)
+            + "\nСначала приведите порты к одинаковой конфигурации."
+        )
+    desc = check_description(description)
+    cmds: list[str] = []
+    if mode != "on" and lacp_enabled is False:
+        cmds.append("feature lacp")
+    # Port-channel создаётся при добавлении первого участника и наследует его настройки.
+    cmds += _per_port([p.name for p in members], [f"channel-group {g} mode {mode}"])
+    if desc:
+        cmds += [f"interface port-channel{g}", f"  description {desc}"]
+    return cmds
+
+
+def pc_add(pc, ports: list) -> list[str]:
+    """Добавить порты в существующий port-channel. force — порт примет настройки port-channel."""
+    _check_members(ports)
+    mode = "active" if pc.is_lacp else "on"
+    return _per_port([p.name for p in ports], [f"channel-group {pc.group} force mode {mode}"])
+
+
+def pc_remove(ports: list) -> list[str]:
+    not_members = [p.name for p in ports if not p.channel]
+    if not_members:
+        raise ValidationError("Порты не входят в port-channel: " + ", ".join(not_members))
+    return _per_port([p.name for p in ports], ["no channel-group"])
+
+
+def pc_delete(pc) -> list[str]:
+    return [f"no interface port-channel{pc.group}"]
+
+
 # --------------------------------------------------------------------------- VLAN
 
 

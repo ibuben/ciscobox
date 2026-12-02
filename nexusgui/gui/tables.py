@@ -30,7 +30,8 @@ STATE_LABELS = {
 
 class PortTableModel(QAbstractTableModel):
     HEADERS = ["Порт", "Описание", "Админ", "Состояние", "Режим", "VLAN", "Сосед (LLDP)",
-               "Скорость", "Дуплекс", "Тип"]
+               "Скорость", "Дуплекс", "MTU", "Тип"]
+    MTU_COL = 9
 
     def __init__(self):
         super().__init__()
@@ -63,11 +64,12 @@ class PortTableModel(QAbstractTableModel):
             p.description,
             "вкл" if p.admin_up else "выкл",
             STATE_LABELS.get(p.state.lower(), p.state),
-            p.mode,
+            f"{p.mode} → {p.channel}" if p.channel else p.mode,
             p.vlan_summary,
             self._neighbor(p),
             p.speed,
             p.duplex,
+            "" if p.mtu is None else f"{p.mtu}" + (" jumbo" if p.mtu > 1500 else ""),
             p.type,
         ][col]
 
@@ -83,14 +85,20 @@ class PortTableModel(QAbstractTableModel):
                 return natural_key(p.name)
             if col == 5 and p.mode == "access":
                 return f"{p.access_vlan or 0:05d}"
+            if col == self.MTU_COL:
+                return f"{p.mtu or 0:05d}"
             return self._cell(p, col).lower()
         if role == Qt.ForegroundRole:
             color = STATE_COLORS.get(p.state.lower())
             if col in (2, 3) and color is not None:
                 return QBrush(color)
+            if col == self.MTU_COL and p.mtu and p.mtu > 1500:
+                return QBrush(QColor("#42a5f5"))
             if not p.editable:
                 return QBrush(QColor("#8a8a8a"))
         if role == Qt.ToolTipRole:
+            if p.channel and col in (4, self.MTU_COL):
+                return f"Порт входит в {p.channel}: режим, VLAN и MTU задаются на {p.channel}"
             if col == 6 and self.neighbors.get(p.name):
                 return "\n\n".join(
                     f"{n.system_name or n.chassis_id}\nпорт: {n.port_id} {n.port_desc}\n"
@@ -171,6 +179,12 @@ class _SimpleModel(QAbstractTableModel):
     def sort_value(self, item, col: int) -> str:
         return self.values(item)[col].lower()
 
+    def foreground(self, item, col: int) -> QColor | None:
+        return None
+
+    def tooltip(self, item, col: int) -> str | None:
+        return self.values(item)[col]
+
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.items)
 
@@ -186,11 +200,22 @@ class _SimpleModel(QAbstractTableModel):
         if not index.isValid():
             return None
         item = self.items[index.row()]
-        if role in (Qt.DisplayRole, Qt.ToolTipRole):
-            return self.values(item)[index.column()]
+        col = index.column()
+        if role == Qt.DisplayRole:
+            return self.values(item)[col]
+        if role == Qt.ToolTipRole:
+            return self.tooltip(item, col)
         if role == SORT_ROLE:
-            return self.sort_value(item, index.column())
+            return self.sort_value(item, col)
+        if role == Qt.ForegroundRole:
+            color = self.foreground(item, col)
+            return QBrush(color) if color is not None else None
+        if role == Qt.TextAlignmentRole and self.is_numeric(col):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
         return None
+
+    def is_numeric(self, col: int) -> bool:
+        return False
 
 
 class MacTableModel(_SimpleModel):

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
@@ -10,6 +12,9 @@ from PySide6.QtGui import QAction, QFontDatabase, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QFileDialog,
+    QMenu,
+    QToolButton,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -26,17 +31,22 @@ from PySide6.QtWidgets import (
 )
 
 from .. import commands as C
-from .. import profiles
-from ..model import NexusClient, Port, Snapshot, Vlan
+from .. import configtools, profiles
+from ..model import NexusClient, Port, PortChannel, Snapshot, SwitchInfo, Vlan
 from ..transport import CommandError, ConnectionParams, connect
 from .dialogs import (
     AccessVlanDialog,
     ConfirmDialog,
     ConnectDialog,
     DescriptionDialog,
+    DiffDialog,
+    MtuDialog,
+    PortChannelCreateDialog,
+    PortPickDialog,
     TrunkDialog,
     VlanDialog,
 )
+from .ops_tabs import PortChannelTab, StatsTab, TransceiverTab
 from .tables import (
     FilterProxy,
     LldpTableModel,
@@ -94,6 +104,9 @@ class MainWindow(QMainWindow):
         self._busy = False
         self._tasks: set[_Task] = set()
         self._closing = False
+        self.info: SwitchInfo | None = None
+        self._backup_done = False  # автобэкап перед первым изменением в сеансе
+        self._last_auto_backup = ""
 
         self._build_toolbar()
         self._build_tabs()
@@ -118,6 +131,19 @@ class MainWindow(QMainWindow):
         self.act_disconnect = QAction("Отключиться", self, triggered=self.on_disconnect)
         for a in (self.act_connect, self.act_refresh, self.act_save, self.act_disconnect):
             tb.addAction(a)
+
+        tb.addSeparator()
+        self.act_diff = QAction("Несохранённые изменения (diff running ↔ startup)", self,
+                                triggered=self.on_show_diff)
+        self.act_backup = QAction("Сделать бэкап running-config", self, triggered=self.on_backup)
+        self.act_compare = QAction("Сравнить с бэкапом…", self, triggered=self.on_compare_backup)
+        self.act_backup_dir = QAction("Открыть папку бэкапов", self, triggered=self.on_open_backups)
+        menu = QMenu(self)
+        for a in (self.act_diff, self.act_backup, self.act_compare, self.act_backup_dir):
+            menu.addAction(a)
+        self.config_button = QToolButton(text="Конфигурация ▾", popupMode=QToolButton.InstantPopup)
+        self.config_button.setMenu(menu)
+        tb.addWidget(self.config_button)
         self.info_label = QLabel("Не подключено")
         self.statusBar().addPermanentWidget(self.info_label)
         self.unsaved_label = QLabel()
@@ -142,7 +168,9 @@ class MainWindow(QMainWindow):
         self.btn_desc = QPushButton("Описание…", clicked=self.on_description)
         self.btn_access = QPushButton("Access VLAN…", clicked=self.on_access)
         self.btn_trunk = QPushButton("Trunk…", clicked=self.on_trunk)
-        self.port_buttons = [self.btn_up, self.btn_down, self.btn_desc, self.btn_access, self.btn_trunk]
+        self.btn_mtu = QPushButton("MTU…", clicked=self.on_mtu)
+        self.port_buttons = [self.btn_up, self.btn_down, self.btn_desc, self.btn_access, self.btn_trunk,
+                             self.btn_mtu]
         self.btn_port_macs = QPushButton("MAC на порту", clicked=self.on_port_macs)
 
         w = QWidget()
@@ -229,6 +257,14 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.lldp_table)
         tabs.addTab(w, "LLDP-соседи")
 
+        # --- Счётчики, трансиверы, port-channel
+        self.stats_tab = StatsTab(self)
+        tabs.addTab(self.stats_tab, "Счётчики")
+        self.xcvr_tab = TransceiverTab(self)
+        tabs.addTab(self.xcvr_tab, "Трансиверы")
+        self.pc_tab = PortChannelTab(self)
+        tabs.addTab(self.pc_tab, "Port-channel")
+
         # --- Журнал
         self.log_view = QPlainTextEdit(readOnly=True)
         self.log_view.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
@@ -254,6 +290,11 @@ class MainWindow(QMainWindow):
         self.btn_vcreate.setEnabled(idle and connected)
         self.btn_vrename.setEnabled(idle and connected and len(vlans) == 1)
         self.btn_vdelete.setEnabled(idle and connected and bool(vlans))
+        for a in (self.act_diff, self.act_backup, self.act_compare, self.act_backup_dir):
+            a.setEnabled(idle and connected)
+        self.stats_tab.update_actions()
+        self.xcvr_tab.update_actions()
+        self.pc_tab.update_actions()
         self.unsaved_label.setText("Есть несохранённые изменения" if self.unsaved else "")
 
     def log(self, text: str):
@@ -318,8 +359,11 @@ class MainWindow(QMainWindow):
         self.params = params
         self.unsaved = False
         self._mac_loaded = False
+        self._backup_done = False
+        self.xcvr_tab.reset()
 
         def show_info(info):
+            self.info = info
             text = f"{info.hostname} · {info.model} · NX-OS {info.version} · {client.transport.description}"
             self.info_label.setText(text)
             self.setWindowTitle(f"Nexus Manager — {info.hostname or params.host}")
@@ -342,6 +386,10 @@ class MainWindow(QMainWindow):
         self.mac_model.set_items([])
         self.lldp_model.set_items([])
         self.lldp_status.clear()
+        self.stats_tab.update_snapshot(self.snapshot)
+        self.pc_tab.update_snapshot(self.snapshot)
+        self.xcvr_tab.reset()
+        self.info = None
         self._mac_loaded = False
         self._fill_mac_combos()
         self._update_mac_count()
@@ -378,9 +426,13 @@ class MainWindow(QMainWindow):
             self.lldp_status.setStyleSheet("")
         for t in (self.port_table, self.vlan_table, self.lldp_table):
             t.resizeColumnsToContents()
+        self.stats_tab.update_snapshot(snap)
+        self.pc_tab.update_snapshot(snap)
         self._fill_mac_combos()
+        jumbo = f"{snap.jumbo_mtu}" if snap.jumbo_mtu_known else f"{snap.jumbo_mtu}? (не прочитан)"
         self.statusBar().showMessage(
-            f"Портов: {len(snap.ports)}, VLAN: {len(snap.vlans)}, LLDP-соседей: {len(snap.lldp)}", 5000)
+            f"Портов: {len(snap.ports)}, VLAN: {len(snap.vlans)}, LLDP-соседей: {len(snap.lldp)}, "
+            f"system jumbomtu: {jumbo}", 8000)
         self._update_actions()
         if self.tabs.currentWidget() is self.mac_tab:
             # Открыта вкладка MAC — после изменений перечитаем и её.
@@ -408,8 +460,11 @@ class MainWindow(QMainWindow):
         self.mac_proxy.set_vlan(self.mac_vlan.currentData() or "")
 
     def _tab_changed(self, *_):
-        if self.tabs.currentWidget() is self.mac_tab and self.client and not self._mac_loaded:
+        current = self.tabs.currentWidget()
+        if current is self.mac_tab and self.client and not self._mac_loaded:
             self.load_mac()
+        if current is self.xcvr_tab and self.client and not self.xcvr_tab.loaded:
+            self.xcvr_tab.load()
 
     def load_mac(self):
         if not self.client:
@@ -477,7 +532,41 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, title, f"{err}{hint}")
             self.refresh()
 
-        self.run_task(lambda: client.apply(to_send), done, "Отправка команд…", failed)
+        need_backup = not self._backup_done
+        hostname = self.info.hostname if self.info else ""
+
+        def work():
+            # Перед первым изменением в сеансе сохраняем running-config — точка отката.
+            if need_backup:
+                try:
+                    path = configtools.save_backup(params.host, hostname, client.running_config(), "auto")
+                    self._last_auto_backup = str(path)
+                except Exception as e:  # noqa: BLE001 - бэкап не должен блокировать работу
+                    self._last_auto_backup = f"не удалось: {e}"
+            client.apply(to_send)
+
+        def done_with_backup(result):
+            if need_backup:
+                self._backup_done = True
+                self.log(f"Автобэкап перед первым изменением: {self._last_auto_backup}")
+            done(result)
+
+        self.run_task(work, done_with_backup, "Отправка команд…", failed)
+
+    def run_exec(self, title: str, cmds: list[str], warnings: list[str] | None = None):
+        """Exec-команды (clear counters): подтверждение, журнал, обновление. Конфиг не меняется."""
+        if not self.client or not cmds:
+            return
+        if ConfirmDialog(title, cmds, warnings, self).exec() != ConfirmDialog.Accepted:
+            return
+        client, params = self.client, self.params
+
+        def done(_):
+            self.log(f"{title}: выполнено\n    " + "\n    ".join(cmds))
+            profiles.audit(params.host, params.username, cmds, "OK")
+            self.refresh()
+
+        self.run_task(lambda: client.run(cmds), done, "Выполнение команд…")
 
     def _ports_or_warn(self) -> list[Port]:
         ports = self.selected_ports()
@@ -549,6 +638,127 @@ class MainWindow(QMainWindow):
             warnings.append(f"Порты {', '.join(access)} сейчас access и станут trunk.")
         self.apply("Trunk", dlg.commands, warnings)
 
+    def on_mtu(self):
+        ports = self._ports_or_warn()
+        if not ports:
+            return
+        members = [p for p in ports if p.channel]
+        if members:
+            channels = sorted({p.channel for p in members})
+            QMessageBox.information(
+                self, "MTU",
+                "Выбраны участники port-channel: " + ", ".join(p.name for p in members)
+                + f".\nMTU для них задаётся на самом {', '.join(channels)} — выберите его в таблице.",
+            )
+            return
+        jumbo = self.snapshot.jumbo_mtu
+        dlg = MtuDialog(ports, jumbo, self)
+        if dlg.exec() != MtuDialog.Accepted:
+            return
+        new = dlg.value
+        warnings = []
+        lowering = [p.name for p in ports if p.mtu and p.mtu > new]
+        if lowering:
+            warnings.append(f"MTU уменьшается на {', '.join(lowering)}: jumbo-кадры (iSCSI, NFS, vMotion "
+                            "и т.п.) через эти порты перестанут проходить.")
+        nbrs = self.snapshot.neighbors_by_port()
+        linked = [f"{p.name} ↔ {n.short}" for p in ports for n in nbrs.get(p.name, [])]
+        if linked:
+            warnings.append("Проверьте такой же MTU на соседях: " + "; ".join(linked))
+        pcs = [p.name for p in ports if p.name.startswith("port-channel")]
+        if pcs:
+            warnings.append(f"MTU {', '.join(pcs)} применится ко всем его участникам.")
+        if not self.snapshot.jumbo_mtu_known:
+            warnings.append(f"Не удалось прочитать system jumbomtu, использовано значение по умолчанию {jumbo}.")
+        self.apply("MTU", dlg.commands, warnings)
+
+    # ------------------------------------------------------------------ port-channel
+
+    def _free_ethernet(self) -> list[Port]:
+        return [p for p in self.snapshot.ports if C.ETHERNET_RE.match(p.name) and not p.channel]
+
+    def _neighbor_warnings(self, ports: list[Port]) -> list[str]:
+        nbrs = self.snapshot.neighbors_by_port()
+        linked = [f"{p.name} ↔ {n.short}" for p in ports for n in nbrs.get(p.name, [])]
+        return [f"Соседи по LLDP: {'; '.join(linked)}"] if linked else []
+
+    def on_pc_create(self, *_):
+        snap = self.snapshot
+        preselected = {p.name for p in self.selected_ports() if C.ETHERNET_RE.match(p.name)}
+        dlg = PortChannelCreateDialog(self._free_ethernet(), preselected,
+                                      [pc.group for pc in snap.port_channels],
+                                      snap.neighbors_by_port(), snap.lacp_enabled, self)
+        if dlg.exec() != PortChannelCreateDialog.Accepted:
+            return
+        members = dlg.members
+        warnings = []
+        if "feature lacp" in dlg.commands:
+            warnings.append("Будет включена функция LACP (feature lacp).")
+        live = [p.name for p in members if p.state == "connected"]
+        if live:
+            warnings.append(f"Активные порты ({', '.join(live)}) кратковременно потеряют связь при сборке.")
+        if dlg.mode_key == "on":
+            warnings.append("Статический режим без LACP: если сосед не настроен так же, возможна петля "
+                            "или потеря трафика. По возможности используйте LACP active.")
+        else:
+            warnings.append("Сосед должен быть настроен на LACP для тех же портов, иначе порты уйдут "
+                            "в suspended/individual.")
+        warnings += self._neighbor_warnings(members)
+        self.tabs.setCurrentWidget(self.pc_tab)
+        self.apply("Создать port-channel", dlg.commands, warnings)
+
+    def _selected_pc(self) -> PortChannel | None:
+        sel = self.pc_tab.selected()
+        return sel[0] if len(sel) == 1 else None
+
+    def on_pc_add(self, *_):
+        pc = self._selected_pc()
+        if not pc:
+            return
+        dlg = PortPickDialog(
+            f"Добавить порты в {pc.name}",
+            f"Порты получат настройки {pc.name} (режим, VLAN, MTU) — команда channel-group … force.",
+            self._free_ethernet(), self.snapshot.neighbors_by_port(),
+            lambda ports: C.pc_add(pc, ports), self)
+        if dlg.exec() != PortPickDialog.Accepted:
+            return
+        warnings = [f"Текущие настройки выбранных портов будут заменены настройками {pc.name}."]
+        warnings += self._neighbor_warnings(dlg.selected)
+        self.apply(f"Добавить порты в {pc.name}", dlg.commands, warnings)
+
+    def on_pc_remove(self, *_):
+        pc = self._selected_pc()
+        if not pc:
+            return
+        by_name = {p.name: p for p in self.snapshot.ports}
+        members = [by_name[m] for m, _ in pc.members if m in by_name]
+        if not members:
+            QMessageBox.information(self, pc.name, "В port-channel нет участников.")
+            return
+        dlg = PortPickDialog(f"Убрать порты из {pc.name}", "Отметьте порты, которые нужно вывести из бандла:",
+                             members, self.snapshot.neighbors_by_port(), C.pc_remove, self)
+        if dlg.exec() != PortPickDialog.Accepted:
+            return
+        warnings = ["Порт станет самостоятельным. Если сосед держит его в статическом LAG (mode on), "
+                    "возможна петля — при необходимости сначала выключите порт."]
+        if len(dlg.selected) == len(members):
+            warnings.append(f"Будут убраны ВСЕ участники — {pc.name} перестанет передавать трафик.")
+        self.apply(f"Убрать порты из {pc.name}", dlg.commands, warnings)
+
+    def on_pc_delete(self, *_):
+        pc = self._selected_pc()
+        if not pc:
+            return
+        by_name = {p.name: p for p in self.snapshot.ports}
+        members = [by_name[m] for m, _ in pc.members if m in by_name]
+        warnings = [f"{pc.name} будет удалён вместе с настройками (VLAN, описание, MTU)."]
+        if members:
+            warnings.append("Участники выйдут из бандла: " + ", ".join(p.name for p in members))
+        if pc.is_up:
+            warnings.append(f"{pc.name} сейчас активен — трафик через него прервётся.")
+        warnings += self._neighbor_warnings(members)
+        self.apply(f"Удалить {pc.name}", C.pc_delete(pc), warnings)
+
     def on_vlan_create(self):
         dlg = VlanDialog(parent=self)
         if dlg.exec() != VlanDialog.Accepted:
@@ -580,7 +790,77 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ сохранение
 
-    def on_save(self, then_close: bool = False):
+    def _fetch_diff(self, on_diff):
+        """Читает startup и running в фоне и передаёт diff в on_diff(diff)."""
+        client = self.client
+
+        def work():
+            return configtools.config_diff(client.startup_config(), client.running_config(),
+                                           "startup-config", "running-config")
+
+        self.run_task(work, on_diff, "Сравнение running-config и startup-config…")
+
+    def on_show_diff(self, *_):
+        if self.client:
+            self._fetch_diff(lambda diff: DiffDialog(
+                "Несохранённые изменения", diff,
+                "Чем running-config (текущий) отличается от startup-config (загрузится после перезагрузки).",
+                parent=self).exec())
+
+    def on_save(self, *_):
+        """Перед сохранением показывает, что именно попадёт в startup-config."""
+        if not self.client:
+            return
+
+        def show(diff):
+            header = "Эти изменения будут записаны в startup-config:" if diff else \
+                "running-config совпадает со startup-config. Сохранить всё равно?"
+            if DiffDialog("Сохранить конфигурацию", diff, header, "Сохранить", self).exec() \
+                    == DiffDialog.Accepted:
+                self._save()
+
+        self._fetch_diff(show)
+
+    def on_backup(self, *_):
+        if not self.client:
+            return
+        client, host = self.client, self.params.host
+        hostname = self.info.hostname if self.info else ""
+
+        def done(path):
+            self.log(f"Бэкап running-config: {path}")
+            QMessageBox.information(self, "Бэкап", f"running-config сохранён:\n{path}")
+
+        self.run_task(lambda: configtools.save_backup(host, hostname, client.running_config()),
+                      done, "Чтение show running-config…")
+
+    def on_compare_backup(self, *_):
+        if not self.client:
+            return
+        start = str(configtools.backup_dir(self.params.host))
+        path, _ = QFileDialog.getOpenFileName(self, "Выберите бэкап", start,
+                                              "Конфигурации (*.cfg *.txt);;Все файлы (*)")
+        if not path:
+            return
+        try:
+            old = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            QMessageBox.critical(self, "Бэкап", str(e))
+            return
+        client = self.client
+        name = Path(path).name
+        self.run_task(
+            lambda: configtools.config_diff(old, client.running_config(), name, "running-config"),
+            lambda diff: DiffDialog("Сравнение с бэкапом", diff,
+                                    f"Что изменилось в running-config с момента бэкапа {name}.",
+                                    parent=self).exec(),
+            "Чтение show running-config…")
+
+    def on_open_backups(self, *_):
+        if self.params:
+            os.startfile(configtools.backup_dir(self.params.host))  # noqa: S606 - локальная папка
+
+    def _save(self, then_close: bool = False):
         if not self.client:
             return
         client, params = self.client, self.params
@@ -617,7 +897,7 @@ class MainWindow(QMainWindow):
                 return
             if r == QMessageBox.Save:
                 event.ignore()
-                self.on_save(then_close=True)
+                self._save(then_close=True)
                 return
         self.client.close()
         event.accept()

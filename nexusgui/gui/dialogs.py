@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
@@ -12,9 +14,13 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
+    QRadioButton,
     QSpinBox,
+    QTextEdit,
     QVBoxLayout,
 )
 
@@ -292,6 +298,200 @@ class TrunkDialog(ValidatingDialog):
     def build(self):
         return C.port_trunk([p.name for p in self.ports], _combo_vlan(self.native) or None,
                             self.allowed.text(), self.action_key)
+
+
+class MtuDialog(ValidatingDialog):
+    """Выбор MTU: стандартный, jumbo (system jumbomtu) или произвольный — только для routed-портов."""
+
+    def __init__(self, ports: list[Port], jumbo_mtu: int, parent=None):
+        super().__init__(parent)
+        self.ports = ports
+        self.jumbo_mtu = jumbo_mtu
+        self.setWindowTitle("MTU / Jumbo frame")
+        self.setMinimumWidth(420)
+        any_l2 = any(p.is_l2 for p in ports)
+        current = ports[0].mtu if len({p.mtu for p in ports}) == 1 else None
+
+        self.rb_std = QRadioButton(f"Стандартный — {C.MTU_DEFAULT}")
+        self.rb_jumbo = QRadioButton(f"Jumbo — {jumbo_mtu} (system jumbomtu)")
+        self.rb_custom = QRadioButton("Другое значение (только для routed-портов)")
+        self.custom = QSpinBox()
+        self.custom.setRange(C.MTU_MIN, C.MTU_MAX)
+        self.custom.setValue(current or 9000)
+        self.rb_custom.setEnabled(not any_l2)
+        self.rb_custom.toggled.connect(self.custom.setEnabled)
+        self.custom.setEnabled(False)
+        if current == C.MTU_DEFAULT:
+            self.rb_std.setChecked(True)
+        elif current == jumbo_mtu or current is None:
+            self.rb_jumbo.setChecked(True)
+        elif not any_l2:
+            self.rb_custom.setChecked(True)
+        else:
+            self.rb_jumbo.setChecked(True)
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(_ports_label(ports))
+        if current:
+            lay.addWidget(QLabel(f"Сейчас: {current}"))
+        for w in (self.rb_std, self.rb_jumbo, self.rb_custom, self.custom):
+            lay.addWidget(w)
+        note = QLabel("MTU должен совпадать на обоих концах линка и на всём пути: соседние "
+                      "коммутаторы, сетевые карты серверов/СХД (на хостах обычно 9000). "
+                      "Иначе крупные кадры будут молча теряться.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #8a6d00")
+        lay.addWidget(note)
+        lay.addWidget(_buttons(self, "Далее"))
+
+    @property
+    def value(self) -> int:
+        if self.rb_std.isChecked():
+            return C.MTU_DEFAULT
+        if self.rb_jumbo.isChecked():
+            return self.jumbo_mtu
+        return self.custom.value()
+
+    def build(self):
+        return C.port_mtu(self.ports, self.value, self.jumbo_mtu)
+
+
+# --------------------------------------------------------------------------- port-channel
+
+
+def _port_list(ports: list[Port], neighbors: dict, checked: set[str] | None = None) -> QListWidget:
+    lst = QListWidget()
+    for p in ports:
+        nbr = "; ".join(n.short for n in neighbors.get(p.name, []))
+        text = f"{p.name}  {p.description}  [{p.mode}"
+        text += f", VLAN {p.vlan_summary}" if p.vlan_summary else ""
+        text += f", {p.state}]" + (f"  ↔ {nbr}" if nbr else "")
+        item = QListWidgetItem(text)
+        item.setData(Qt.UserRole, p.name)
+        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+        item.setCheckState(Qt.Checked if checked and p.name in checked else Qt.Unchecked)
+        lst.addItem(item)
+    return lst
+
+
+def _checked(lst: QListWidget, ports: list[Port]) -> list[Port]:
+    by_name = {p.name: p for p in ports}
+    return [by_name[lst.item(i).data(Qt.UserRole)] for i in range(lst.count())
+            if lst.item(i).checkState() == Qt.Checked]
+
+
+class PortChannelCreateDialog(ValidatingDialog):
+    def __init__(self, free_ports: list[Port], preselected: set[str], existing: list[int],
+                 neighbors: dict, lacp_enabled: bool | None, parent=None):
+        super().__init__(parent)
+        self.free_ports = free_ports
+        self.existing = existing
+        self.lacp_enabled = lacp_enabled
+        self.setWindowTitle("Создать port-channel")
+        self.resize(640, 520)
+        self.group = QSpinBox()
+        self.group.setRange(C.PC_MIN, C.PC_MAX)
+        self.group.setValue(next(n for n in range(1, C.PC_MAX + 1) if n not in existing))
+        self.mode = QComboBox()
+        for key, label in C.PC_MODES.items():
+            self.mode.addItem(label, key)
+        self.desc = QLineEdit()
+        self.desc.setPlaceholderText("например esx-01 или uplink-core")
+        self.ports = _port_list(free_ports, neighbors, preselected)
+
+        form = QFormLayout()
+        form.addRow("Номер:", self.group)
+        form.addRow("Режим:", self.mode)
+        form.addRow("Описание:", self.desc)
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(QLabel("Участники (порты должны быть настроены одинаково: режим, VLAN, MTU):"))
+        lay.addWidget(self.ports)
+        hint = QLabel("Port-channel наследует настройки портов. На соседнем устройстве должен быть "
+                      "настроен такой же LAG с теми же портами.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #8a6d00")
+        lay.addWidget(hint)
+        lay.addWidget(_buttons(self, "Далее"))
+
+    @property
+    def members(self) -> list[Port]:
+        return _checked(self.ports, self.free_ports)
+
+    @property
+    def mode_key(self) -> str:
+        return self.mode.currentData()
+
+    def build(self):
+        return C.pc_create(self.group.value(), self.members, self.mode_key, self.desc.text(),
+                           self.existing, self.lacp_enabled)
+
+
+class PortPickDialog(ValidatingDialog):
+    """Выбор портов для добавления в port-channel или удаления из него."""
+
+    def __init__(self, title: str, label: str, ports: list[Port], neighbors: dict, build_fn, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(620, 460)
+        self.all_ports = ports
+        self.build_fn = build_fn
+        self.list = _port_list(ports, neighbors)
+        lay = QVBoxLayout(self)
+        lbl = QLabel(label)
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+        lay.addWidget(self.list)
+        lay.addWidget(_buttons(self, "Далее"))
+
+    @property
+    def selected(self) -> list[Port]:
+        return _checked(self.list, self.all_ports)
+
+    def build(self):
+        if not self.selected:
+            raise C.ValidationError("Отметьте хотя бы один порт.")
+        return self.build_fn(self.selected)
+
+
+# --------------------------------------------------------------------------- diff конфигурации
+
+
+class DiffDialog(QDialog):
+    """Показывает unified diff с подсветкой. ok_text=None — только просмотр."""
+
+    def __init__(self, title: str, diff: list[str], header: str = "", ok_text: str | None = None,
+                 parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(820, 600)
+        lay = QVBoxLayout(self)
+        from ..configtools import diff_stats
+
+        added, removed = diff_stats(diff)
+        summary = header + ("\n" if header else "")
+        summary += f"Добавлено строк: {added}, удалено: {removed}" if diff else "Отличий нет."
+        lbl = QLabel(summary)
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+        view = QTextEdit(readOnly=True)
+        view.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        view.setLineWrapMode(QTextEdit.NoWrap)
+        colors = {"+": "#43a047", "-": "#e53935", "@": "#42a5f5"}
+        lines = []
+        for ln in diff:
+            color = colors.get(ln[:1]) if not ln.startswith(("+++", "---")) else "#8a8a8a"
+            text = html.escape(ln) or "&nbsp;"
+            lines.append(f'<span style="color:{color}">{text}</span>' if color else text)
+        view.setHtml("<pre style='margin:0'>" + "\n".join(lines) + "</pre>")
+        lay.addWidget(view)
+        if ok_text:
+            lay.addWidget(_buttons(self, ok_text))
+        else:
+            box = QDialogButtonBox(QDialogButtonBox.Close)
+            box.button(QDialogButtonBox.Close).setText("Закрыть")
+            box.rejected.connect(self.reject)
+            lay.addWidget(box)
 
 
 # --------------------------------------------------------------------------- VLAN
