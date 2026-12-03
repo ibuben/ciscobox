@@ -1,9 +1,9 @@
 import pytest
 
-from nexusgui import checks
-from nexusgui import commands as C
-from nexusgui.demo import DemoTransport
-from nexusgui.model import NexusClient, Port, parse_ip_interfaces, parse_l3, parse_vrfs
+from ciscobox import checks
+from ciscobox import commands as C
+from ciscobox.demo import DemoTransport
+from ciscobox.model import NexusClient, Port, parse_ip_interfaces, parse_l3, parse_vrfs
 
 # Формат `show ip interface vrf all | json` NX-OS 7.0(3)I7: VRF в параллельной таблице.
 IP_BODY = {
@@ -133,7 +133,7 @@ def test_l3_end_to_end_on_demo():
     assert l3["Vlan30"].admin_up
     assert [a.cidr for a in l3["Vlan10"].addresses] == ["10.10.0.1/24", "10.10.2.1/24"]
     # пересечение адресов демо отклоняет, как NX-OS
-    from nexusgui.transport import CommandError
+    from ciscobox.transport import CommandError
     with pytest.raises(CommandError):
         client.apply(C.strip_indent(C.l3_create("loopback", 9, "10.40.0.9/32")))
     client.apply(C.l3_delete(["Vlan40"]))

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import html
+from datetime import datetime
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -19,9 +21,12 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
+    QPushButton,
     QRadioButton,
     QSpinBox,
     QTextEdit,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
 )
 
@@ -60,24 +65,30 @@ class ValidatingDialog(QDialog):
 # --------------------------------------------------------------------------- подключение
 
 
+SHORT_METHOD = {"nxapi": "NX-API", "ssh": "SSH", "telnet": "Telnet"}
+
+
 class ConnectDialog(QDialog):
+    """Окно подключения в духе WinBox: поля сверху, ниже — список сохранённых коммутаторов.
+
+    Щелчок по строке подставляет её в поля, двойной щелчок (или Enter) — подключается.
+    """
+
+    COLS = ("Адрес", "Заметка", "Пользователь", "Протокол", "Последнее подключение")
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Подключение к коммутатору")
-        self.setMinimumWidth(420)
+        self.resize(760, 520)
         self.params: ConnectionParams | None = None
         self.profiles = profiles.load_profiles()
 
-        self.host = QComboBox()
-        self.host.setEditable(True)
-        self.host.addItems([p["host"] for p in self.profiles])
-        self.host.currentTextChanged.connect(self._fill_from_profile)
-
+        self.host = QLineEdit(placeholderText="mgmt IP или имя")
+        self.note = QLineEdit(placeholderText="например, стойка 3, ядро")
         self.method = QComboBox()
         for key, label in METHOD_LABELS.items():
             self.method.addItem(label, key)
         self.method.currentIndexChanged.connect(self._method_changed)
-
         self.port = QSpinBox()
         self.port.setRange(1, 65535)
         self.port.setValue(DEFAULT_PORTS["nxapi"])
@@ -85,42 +96,149 @@ class ConnectDialog(QDialog):
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.Password)
         self.verify = QCheckBox("Проверять TLS-сертификат")
-        self.remember = QCheckBox("Запомнить пароль (Windows Credential Manager)")
+        self.remember = QCheckBox(f"Запомнить пароль ({profiles.password_store_name()})")
+        if not profiles.keyring_available():
+            self.remember.setEnabled(False)
+            self.remember.setToolTip("Не найдено хранилище паролей. В Linux нужен запущенный Secret Service "
+                                     "(GNOME Keyring или KWallet), иначе пароль придётся вводить каждый раз.")
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color: #8a6d00")
 
-        form = QFormLayout()
-        form.addRow("Адрес (mgmt IP):", self.host)
-        form.addRow("Протокол:", self.method)
-        form.addRow("Порт:", self.port)
-        form.addRow("Пользователь:", self.user)
-        form.addRow("Пароль:", self.password)
-        form.addRow("", self.verify)
-        form.addRow("", self.remember)
+        left = QFormLayout()
+        left.addRow("Адрес:", self.host)
+        left.addRow("Пользователь:", self.user)
+        left.addRow("Пароль:", self.password)
+        left.addRow("", self.remember)
+        right = QFormLayout()
+        right.addRow("Протокол:", self.method)
+        right.addRow("Порт:", self.port)
+        right.addRow("Заметка:", self.note)
+        right.addRow("", self.verify)
+        fields = QHBoxLayout()
+        fields.addLayout(left, 1)
+        fields.addSpacing(12)
+        fields.addLayout(right, 1)
+
+        self.btn_connect = QPushButton("Подключиться", default=True, autoDefault=True)
+        self.btn_connect.clicked.connect(self.accept)
+        self.btn_save = QPushButton("Сохранить", autoDefault=False)
+        self.btn_save.setToolTip("Добавить в список или обновить запись, не подключаясь")
+        self.btn_save.clicked.connect(self._save_only)
+        self.btn_remove = QPushButton("Удалить", autoDefault=False)
+        self.btn_remove.setToolTip("Удалить выбранную запись и её сохранённый пароль")
+        self.btn_remove.clicked.connect(self._remove)
+        btn_cancel = QPushButton("Отмена", autoDefault=False)
+        btn_cancel.clicked.connect(self.reject)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.btn_connect)
+        buttons.addWidget(self.btn_save)
+        buttons.addWidget(self.btn_remove)
+        buttons.addStretch(1)
+        buttons.addWidget(btn_cancel)
+
+        self.filter = QLineEdit(placeholderText="Поиск по адресу, заметке, пользователю…", clearButtonEnabled=True)
+        self.filter.textChanged.connect(self._apply_filter)
+        self.list = QTreeWidget()
+        self.list.setHeaderLabels(list(self.COLS))
+        self.list.setRootIsDecorated(False)
+        self.list.setUniformRowHeights(True)
+        self.list.setAlternatingRowColors(True)
+        self.list.setSortingEnabled(True)
+        self.list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list.header().setSortIndicator(-1, Qt.AscendingOrder)   # порядок файла: свежие сверху
+        self.list.currentItemChanged.connect(lambda cur, _prev: cur and self._fill(cur.data(0, Qt.UserRole)))
+        self.list.itemDoubleClicked.connect(lambda *_: self.accept())
+        QShortcut(QKeySequence.Delete, self.list, activated=self._remove)
 
         lay = QVBoxLayout(self)
-        lay.addLayout(form)
+        lay.addLayout(fields)
         lay.addWidget(self.hint)
-        lay.addWidget(_buttons(self, "Подключиться"))
+        lay.addLayout(buttons)
+        list_head = QHBoxLayout()
+        self.count_label = QLabel()
+        list_head.addWidget(self.count_label)
+        list_head.addStretch(1)
+        list_head.addWidget(self.filter, 1)
+        lay.addSpacing(6)
+        lay.addLayout(list_head)
+        lay.addWidget(self.list, 1)
 
-        if self.profiles:
-            self._fill_from_profile(self.profiles[0]["host"])
+        self._reload()
+        if self.list.topLevelItemCount():
+            self.list.setCurrentItem(self.list.topLevelItem(0))
         self._method_changed()
+        (self.password if self.host.text() else self.host).setFocus()
 
-    def _fill_from_profile(self, host: str):
-        prof = next((p for p in self.profiles if p.get("host") == host), None)
+    # ------------------------------------------------------------------ список
+
+    def _reload(self, select: str | None = None):
+        self.profiles = profiles.load_profiles()
+        self.list.blockSignals(True)
+        self.list.setSortingEnabled(False)
+        self.list.clear()
+        for prof in self.profiles:
+            method = prof.get("method", "nxapi")
+            item = QTreeWidgetItem([
+                prof.get("host", ""),
+                prof.get("note", ""),
+                prof.get("username", ""),
+                f"{SHORT_METHOD.get(method, method)}:{prof.get('port') or DEFAULT_PORTS.get(method, '')}",
+                prof.get("last_connected", ""),
+            ])
+            item.setData(0, Qt.UserRole, prof)
+            self.list.addTopLevelItem(item)
+            if prof.get("host") == select:
+                self.list.setCurrentItem(item)
+        self.list.setSortingEnabled(True)
+        for col in (0, 2, 3, 4):
+            self.list.resizeColumnToContents(col)
+        self.list.setColumnWidth(1, max(self.list.columnWidth(1), 160))
+        self.list.blockSignals(False)
+        self._apply_filter(self.filter.text())
+
+    def _apply_filter(self, text: str):
+        needle = text.strip().lower()
+        shown = 0
+        for i in range(self.list.topLevelItemCount()):
+            item = self.list.topLevelItem(i)
+            hit = not needle or any(needle in item.text(c).lower() for c in range(len(self.COLS)))
+            item.setHidden(not hit)
+            shown += hit
+        total = self.list.topLevelItemCount()
+        self.count_label.setText(f"Сохранённые подключения: {total}" if shown == total
+                                 else f"Сохранённые подключения: {shown} из {total}")
+        self.btn_remove.setEnabled(total > 0)
+
+    def _fill(self, prof: dict):
         if not prof:
             return
-        idx = self.method.findData(prof.get("method", "nxapi"))
+        method = prof.get("method", "nxapi")
+        idx = self.method.findData(method)
         if idx >= 0:
             self.method.setCurrentIndex(idx)
-        self.port.setValue(int(prof.get("port") or DEFAULT_PORTS[prof.get("method", "nxapi")]))
+        self.host.setText(prof.get("host", ""))
+        self.note.setText(prof.get("note", ""))
+        self.port.setValue(int(prof.get("port") or DEFAULT_PORTS[method]))
         self.user.setText(prof.get("username", ""))
         self.verify.setChecked(bool(prof.get("verify_tls")))
-        pw = profiles.get_password(host, prof.get("username", ""))
+        pw = profiles.get_password(prof.get("host", ""), prof.get("username", ""))
         self.password.setText(pw or "")
         self.remember.setChecked(pw is not None)
+
+    def _remove(self):
+        item = self.list.currentItem()
+        if item is None or item.isHidden():
+            return
+        host = item.text(0)
+        label = f"{host} ({item.text(1)})" if item.text(1) else host
+        if QMessageBox.question(self, "Удалить подключение",
+                                f"Удалить {label} из списка вместе с сохранённым паролем?") != QMessageBox.Yes:
+            return
+        profiles.delete_profile(host)
+        self._reload()
+
+    # ------------------------------------------------------------------ поля
 
     def _method_changed(self):
         m = self.method.currentData()
@@ -134,26 +252,43 @@ class ConnectDialog(QDialog):
                       "первичной настройки (например, чтобы включить feature nxapi).",
         }[m])
 
-    def accept(self):
-        host = self.host.currentText().strip()
+    def _form_profile(self) -> dict | None:
+        host = self.host.text().strip()
         if not host or not self.user.text().strip():
             QMessageBox.warning(self, "Подключение", "Укажите адрес и пользователя.")
+            return None
+        return {
+            "host": host, "method": self.method.currentData(), "port": self.port.value(),
+            "username": self.user.text().strip(), "verify_tls": self.verify.isChecked(),
+            "note": self.note.text().strip(),
+        }
+
+    def _store(self, prof: dict, to_top: bool):
+        profiles.save_profile(prof, to_top=to_top)
+        profiles.set_password(prof["host"], prof["username"],
+                              self.password.text() if self.remember.isChecked() else None)
+
+    def _save_only(self):
+        prof = self._form_profile()
+        if prof is None:
             return
-        method = self.method.currentData()
+        self._store(prof, to_top=False)
+        self._reload(select=prof["host"])
+
+    def accept(self):
+        prof = self._form_profile()
+        if prof is None:
+            return
         self.params = ConnectionParams(
-            host=host,
-            username=self.user.text().strip(),
+            host=prof["host"],
+            username=prof["username"],
             password=self.password.text(),
-            method=method,
-            port=self.port.value(),
-            verify_tls=self.verify.isChecked(),
+            method=prof["method"],
+            port=prof["port"],
+            verify_tls=prof["verify_tls"],
         )
-        profiles.save_profile({
-            "host": host, "method": method, "port": self.port.value(),
-            "username": self.params.username, "verify_tls": self.params.verify_tls,
-        })
-        profiles.set_password(host, self.params.username,
-                              self.params.password if self.remember.isChecked() else None)
+        prof["last_connected"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self._store(prof, to_top=True)
         super().accept()
 
 

@@ -2,14 +2,14 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from nexusgui import cluster as K
-from nexusgui import commands as C
-from nexusgui import locate as L
-from nexusgui import rollback as R
-from nexusgui.demo import DemoTransport
-from nexusgui.model import MacEntry, NexusClient, Port, Snapshot
-from nexusgui.rollback import RollbackError
-from nexusgui.transport import CommandError
+from ciscobox import cluster as K
+from ciscobox import commands as C
+from ciscobox import locate as L
+from ciscobox import rollback as R
+from ciscobox.demo import DemoTransport
+from ciscobox.model import MacEntry, NexusClient, Port, Snapshot
+from ciscobox.rollback import RollbackError
+from ciscobox.transport import CommandError
 
 HOSTS = ["Ethernet1/41", "Ethernet1/42", "Ethernet1/43", "Ethernet1/44", "port-channel2"]
 

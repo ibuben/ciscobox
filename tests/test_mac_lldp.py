@@ -1,7 +1,7 @@
-from nexusgui import commands as C
-from nexusgui.demo import DemoTransport
-from nexusgui.model import NexusClient, normalize_ifname, parse_lldp, parse_mac_table
-from nexusgui.transport import CommandError
+from ciscobox import commands as C
+from ciscobox.demo import DemoTransport
+from ciscobox.model import NexusClient, normalize_ifname, parse_lldp, parse_mac_table
+from ciscobox.transport import CommandError
 
 
 def test_normalize_ifname():

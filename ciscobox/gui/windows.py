@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import checks
+from .. import checks, profiles
 from .. import commands as C
 from ..model import Routing
 from ..model import LEVEL_ALARM, LEVEL_WARN, Snapshot
@@ -706,7 +706,7 @@ class LogWindow(QWidget):
         clear = QPushButton(icon("remove"), "Очистить", clicked=self._clear)
         top = QHBoxLayout()
         top.addWidget(QLabel("Подключения, изменения и ошибки текущего сеанса. Полная история — "
-                             "%APPDATA%\\NexusGUI\\audit.log"), 1)
+                             f"{profiles.app_dir() / 'audit.log'}"), 1)
         top.addWidget(clear)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(2, 2, 2, 2)

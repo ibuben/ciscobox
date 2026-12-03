@@ -1,9 +1,9 @@
 import pytest
 
-from nexusgui import commands as C
-from nexusgui.demo import DemoTransport
-from nexusgui.model import NexusClient, Port, parse_jumbomtu, parse_mtu, parse_port_channels
-from nexusgui.transport import CommandError
+from ciscobox import commands as C
+from ciscobox.demo import DemoTransport
+from ciscobox.model import NexusClient, Port, parse_jumbomtu, parse_mtu, parse_port_channels
+from ciscobox.transport import CommandError
 
 
 def test_parse_mtu_and_jumbomtu():

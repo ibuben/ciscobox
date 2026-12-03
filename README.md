@@ -1,4 +1,4 @@
-# Nexus Manager
+# CiscoBox
 
 Настольное приложение для управления коммутаторами Cisco Nexus 3000 (проверялось на
 формате вывода NX-OS 7.0(3)I7). MVP: просмотр и управление портами, управление VLAN.
@@ -153,7 +153,7 @@ force`), убирать их и удалять port-channel целиком.
 - «Сохранить конфигурацию» сначала показывает diff между startup и running,
   то есть ровно то, что будет записано;
 - «Несохранённые изменения» показывает тот же diff без сохранения;
-- бэкап running-config в `%APPDATA%\NexusGUI\backups\<хост>\`;
+- бэкап running-config в папку `backups/<хост>/` (где она лежит — см. «Где хранятся данные»);
 - перед первым изменением в каждом сеансе бэкап делается автоматически;
 - «Сравнить с бэкапом» показывает, что изменилось с момента выбранного бэкапа.
 
@@ -175,7 +175,7 @@ mgmt-адрес и описание системы. Сосед также пок
 - mgmt0 и другие служебные интерфейсы можно только просматривать;
 - изменения попадают в running-config. В startup-config они пишутся только по кнопке
   «Сохранить конфигурацию», а при выходе программа напоминает об этом;
-- каждое изменение записывается в `%APPDATA%\NexusGUI\audit.log`.
+- каждое изменение записывается в `audit.log` в папке данных программы.
 
 ## Подготовка коммутатора
 
@@ -191,29 +191,73 @@ copy running-config startup-config
 
 ## Установка и запуск
 
+Работает в Windows 10/11 и Linux (Python 3.10+, графический сеанс X11 или Wayland).
+
+### Windows
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
-.\.venv\Scripts\python -m nexusgui           # работа с коммутатором
-.\.venv\Scripts\python -m nexusgui --demo    # демо без железа
+.\.venv\Scripts\python -m ciscobox           # работа с коммутатором
+.\.venv\Scripts\python -m ciscobox --demo    # демо без железа
 .\.venv\Scripts\python -m pytest -q          # тесты
 ```
 
-## Сборка в один exe
+### Linux
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m ciscobox           # работа с коммутатором
+.venv/bin/python -m ciscobox --demo    # демо без железа
+.venv/bin/python -m pytest -q          # тесты
+```
+
+Qt 6 нужны системные библиотеки xcb. Если программа пишет `Could not load the Qt platform
+plugin "xcb"`, поставьте их:
+
+```bash
+sudo apt install libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1   # Debian/Ubuntu
+sudo dnf install xcb-util-cursor xcb-util-wm xcb-util-keysyms libxkbcommon-x11      # Fedora/RHEL
+```
+
+Чтобы сохранялись пароли, нужен Secret Service: GNOME Keyring (в GNOME есть сразу) или
+KWallet. Без него флажок «Запомнить пароль» неактивен, и пароль вводится при каждом
+подключении.
+
+## Сборка в один exe (Windows)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 ```
 
-Скрипт ставит PyInstaller в `.venv`, рисует иконку и собирает `dist\NexusManager.exe`
-(около 57 МБ). Python на целевом ПК не нужен. Демо-режим: `NexusManager.exe --demo`.
+Скрипт ставит PyInstaller в `.venv`, рисует иконку и собирает `dist\CiscoBox.exe`
+(около 57 МБ). Python на целевом ПК не нужен. Демо-режим: `CiscoBox.exe --demo`.
 
 - При запуске exe распаковывается во временную папку, поэтому окно появляется через несколько
   секунд.
 - Exe не подписан: Windows SmartScreen может предупредить при первом запуске
   («Подробнее» → «Выполнить в любом случае»).
-- Настройки, профили, пароли (Windows Credential Manager), бэкапы и `audit.log` те же, что
-  при запуске из исходников: `%APPDATA%\NexusGUI` и реестр пользователя.
+- Настройки, профили, пароли, бэкапы и `audit.log` те же, что при запуске из исходников.
+
+## Сборка в один файл (Linux)
+
+```bash
+./build_linux.sh
+```
+
+Скрипт создаёт `.venv`, если его нет, и собирает `dist/CiscoBox` плюс `dist/ciscobox.png`
+и `dist/ciscobox.desktop` для меню приложений. Команды установки в `~/.local` скрипт печатает
+в конце. Собирайте на самой старой из систем, где программа будет работать: бинарник
+не запустится там, где glibc старее, чем на машине сборки.
+
+## Где хранятся данные
+
+| | Windows | Linux |
+|---|---|---|
+| Профили, бэкапы, `audit.log` | `%APPDATA%\CiscoBox` | `~/.config/CiscoBox` (или `$XDG_CONFIG_HOME/CiscoBox`) |
+| Настройки окна и тема | реестр, `HKCU\Software\CiscoBox` | `~/.config/CiscoBox/CiscoBox.conf` |
+| Пароли («Запомнить пароль») | Windows Credential Manager | Secret Service (GNOME Keyring / KWallet) |
 
 ## Способы подключения
 
@@ -223,13 +267,13 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 | SSH | netmiko, `show … \| json` | если NX-API выключен |
 | Telnet | то же, пароль идёт открытым текстом | только чтобы включить NX-API |
 
-Профили подключений лежат в `%APPDATA%\NexusGUI\profiles.json` (без паролей).
-Пароли хранятся в Windows Credential Manager, если отмечено «Запомнить пароль».
+Список сохранённых подключений хранится в `profiles.json` в папке данных, без паролей.
+Пароли попадают в системное хранилище, только если отмечено «Запомнить пароль».
 
 ## Структура
 
 ```
-nexusgui/
+ciscobox/
   transport.py   NX-API / SSH / Telnet, единый интерфейс show/configure/save
   model.py       разбор JSON NX-OS → Port, Vlan; NexusClient
   commands.py    генерация и проверка команд конфигурации
@@ -253,7 +297,8 @@ nexusgui/
     style.py        темы и иконки (рисуются кодом)
     tables.py, ops_models.py, dialogs.py
 tests/
-nexus_manager.py     точка входа для сборки exe
-build_exe.ps1        сборка dist\NexusManager.exe (PyInstaller)
+ciscobox.py     точка входа для сборки exe
+build_exe.ps1        сборка dist\CiscoBox.exe (PyInstaller)
+build_linux.sh       сборка dist/CiscoBox для Linux (PyInstaller)
 tools/make_icon.py   иконка приложения
 ```

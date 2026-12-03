@@ -1,8 +1,8 @@
 import pytest
 
-from nexusgui import commands as C
-from nexusgui.demo import DemoTransport
-from nexusgui.model import NexusClient, parse_ports, parse_vlans, rows
+from ciscobox import commands as C
+from ciscobox.demo import DemoTransport
+from ciscobox.model import NexusClient, parse_ports, parse_vlans, rows
 
 
 # --------------------------------------------------------------------------- разбор NX-OS JSON

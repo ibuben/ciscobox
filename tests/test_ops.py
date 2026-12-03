@@ -2,10 +2,10 @@
 
 import pytest
 
-from nexusgui import commands as C
-from nexusgui import configtools
-from nexusgui.demo import DemoTransport
-from nexusgui.model import (
+from ciscobox import commands as C
+from ciscobox import configtools
+from ciscobox.demo import DemoTransport
+from ciscobox.model import (
     LEVEL_ALARM,
     LEVEL_OK,
     LEVEL_WARN,
@@ -16,7 +16,7 @@ from nexusgui.model import (
     parse_stats,
     parse_transceivers,
 )
-from nexusgui.transport import CommandError
+from ciscobox.transport import CommandError
 
 
 def ports_of(client):

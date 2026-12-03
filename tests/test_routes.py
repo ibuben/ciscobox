@@ -1,10 +1,10 @@
 import pytest
 
-from nexusgui import checks
-from nexusgui import commands as C
-from nexusgui.demo import DemoTransport
-from nexusgui.model import NexusClient, Routing, format_uptime, parse_routes, parse_static_routes
-from nexusgui.transport import CommandError
+from ciscobox import checks
+from ciscobox import commands as C
+from ciscobox.demo import DemoTransport
+from ciscobox.model import NexusClient, Routing, format_uptime, parse_routes, parse_static_routes
+from ciscobox.transport import CommandError
 
 # Формат `show ip route vrf all | json` NX-OS 7.0(3)I7 (один VRF — dict, не list).
 ROUTE_BODY = {"TABLE_vrf": {"ROW_vrf": {"vrf-name-out": "default", "TABLE_addrf": {"ROW_addrf": {

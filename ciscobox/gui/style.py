@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import sys
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
@@ -45,8 +46,9 @@ def apply_theme(app: QApplication, dark: bool = False) -> dict:
     for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
         pal.setColor(QPalette.Disabled, role, QColor(c["disabled"]))
     app.setPalette(pal)
-    font = QFont("Segoe UI", 9)
-    app.setFont(font)
+    if sys.platform == "win32":
+        app.setFont(QFont("Segoe UI", 9))
+    # В Linux и macOS остаётся системный шрифт: Segoe UI там нет, а подмена выглядит хуже.
     app.setStyleSheet(f"""
         QTableView {{ gridline-color: {c['mid']}; selection-background-color: {c['highlight']}; }}
         QHeaderView::section {{ background: {c['header']}; padding: 2px 6px; border: 0;
@@ -295,6 +297,41 @@ def icon(name: str) -> QIcon:
         p.end()
         _cache[name] = QIcon(pm)
     return _cache[name]
+
+
+def draw_app_icon(size: int) -> QPixmap:
+    """Иконка приложения: корпус коммутатора с портами."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.scale(size / 64, size / 64)
+    p.setPen(QPen(QColor("#263238"), 2))
+    p.setBrush(QColor("#37474f"))
+    p.drawRoundedRect(QRectF(3, 16, 58, 32), 5, 5)
+    # порты: зелёные — работают, серый — выключен
+    for i in range(6):
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#9e9e9e" if i == 4 else "#66bb6a"))
+        p.drawRect(QRectF(8 + i * 8.5, 30, 6, 8))
+    p.setBrush(QColor("#42a5f5"))
+    p.drawEllipse(QPointF(10, 22), 2.2, 2.2)
+    f = QFont()
+    f.setPixelSize(9)
+    f.setBold(True)
+    p.setFont(f)
+    p.setPen(QColor("#eceff1"))
+    p.drawText(QRectF(14, 17, 44, 10), Qt.AlignRight | Qt.AlignVCenter, "NX")
+    p.end()
+    return pm
+
+
+def app_icon() -> QIcon:
+    """Иконка окна: в Linux её больше неоткуда взять (у exe в Windows она вшита)."""
+    ic = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        ic.addPixmap(draw_app_icon(size))
+    return ic
 
 
 def brush(color: str) -> QBrush:

@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QPainter
+from PySide6.QtCore import QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QKeySequence, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -54,7 +53,8 @@ from .port_props import PortPropsWindow
 from .style import icon
 from .windows import WINDOW_CLASSES
 
-APP_NAME = "Nexus Manager"
+APP_NAME = "CiscoBox"
+OFFLINE_MENU = ("log",)   # разделы, которые открываются и без подключения
 SECURITY_WINDOWS = ("portsec", "stp", "dhcp", "hosts")
 MENU_GROUPS = ("config", "security", "cluster")
 
@@ -167,7 +167,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.resize(1360, 820)
-        self.settings = QSettings("NexusGUI", "NexusManager")
+        self.settings = QSettings("CiscoBox", "CiscoBox")
         self.client: NexusClient | None = None
         self.params: ConnectionParams | None = None
         self.security = None          # SecurityInfo, читается по требованию
@@ -326,6 +326,9 @@ class MainWindow(QMainWindow):
         self.act_disconnect.setEnabled(idle and connected)
         self.act_refresh.setEnabled(idle and connected)
         self.act_save.setEnabled(idle and connected)
+        for i in range(self.menu.topLevelItemCount()):
+            item = self.menu.topLevelItem(i)
+            item.setDisabled(not connected and item.data(0, Qt.UserRole) not in OFFLINE_MENU)
         self.unsaved_label.setText("● Есть несохранённые изменения" if self.unsaved else "")
 
     def log(self, text: str):
@@ -498,7 +501,8 @@ class MainWindow(QMainWindow):
         self.unsaved = False
         self._queue.clear()
         self._layout_restored = False
-        for key in [k for k in self.windows if k.startswith("props:")]:
+        # Без подключения окна всё равно пусты; раскладка сохранена выше и вернётся при подключении.
+        for key in [k for k in self.windows if k not in OFFLINE_MENU]:
             self.windows[key].close()
         self.snapshot = Snapshot()
         self.snapshot_changed.emit(self.snapshot)
@@ -1038,7 +1042,9 @@ class MainWindow(QMainWindow):
 
     def on_open_backups(self, *_):
         if self.params:
-            os.startfile(configtools.backup_dir(self.params.host))  # noqa: S606 - локальная папка
+            folder = configtools.backup_dir(self.params.host)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                QMessageBox.information(self, APP_NAME, f"Бэкапы лежат в папке:\n{folder}")
 
     def _save(self, then_close: bool = False):
         if not self.client:

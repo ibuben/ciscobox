@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from nexusgui.transport import CommandError, ConnectionParams, NxapiTransport, TransportError
+from ciscobox.transport import CommandError, ConnectionParams, NxapiTransport, TransportError
 
 
 class FakeResponse:

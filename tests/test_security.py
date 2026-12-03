@@ -1,17 +1,17 @@
 import pytest
 
-from nexusgui import checks
-from nexusgui import commands as C
-from nexusgui.demo import DemoTransport
-from nexusgui.model import NexusClient, Port
-from nexusgui.security import (
+from ciscobox import checks
+from ciscobox import commands as C
+from ciscobox.demo import DemoTransport
+from ciscobox.model import NexusClient, Port
+from ciscobox.security import (
     SecurityConfig,
     normalize_mac,
     parse_dhcp_bindings,
     parse_security_config,
     parse_stp_root,
 )
-from nexusgui.transport import CommandError
+from ciscobox.transport import CommandError
 
 CONFIG = """
 feature dhcp
