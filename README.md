@@ -302,3 +302,14 @@ build_exe.ps1        сборка dist\CiscoBox.exe (PyInstaller)
 build_linux.sh       сборка dist/CiscoBox для Linux (PyInstaller)
 tools/make_icon.py   иконка приложения
 ```
+
+## Лицензия
+
+Copyright © 2026 eXUnity LAB
+
+CiscoBox распространяется по лицензии [GNU AGPL-3.0](LICENSE): программу можно использовать,
+изменять и распространять, но изменённую версию нужно открывать под той же лицензией, в том
+числе если она доступна пользователям по сети.
+
+Cisco, Nexus и NX-OS — товарные знаки Cisco Systems, Inc. CiscoBox — независимый проект,
+не связанный с Cisco и не одобренный ею.
